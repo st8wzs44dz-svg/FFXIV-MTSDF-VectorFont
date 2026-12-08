@@ -26,13 +26,13 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
 {
     private const uint SHCD_TYPE = 0x73686364; // 'shcd'
 
-    private static readonly (string GamePath, string EntryPoint, string FileName)[] Targets =
+    private static readonly (string PascalPath, string LowerPath, string EntryPoint, string FileName)[] Targets =
     [
-        ("shader/sm5/shcd/fontps.shcd",          "PS_FontMain",      "fontps.shcd"),
-        ("shader/sm5/shcd/fontembossps.shcd",    "PS_FontMain",      "fontembossps.shcd"),
-        ("shader/sm5/shcd/fonthighlightps.shcd", "PS_FontHighlight", "fonthighlightps.shcd"),
-        ("shader/sm5/shcd/fontedgeps.shcd",      "PS_FontEdge",      "fontedgeps.shcd"),
-        ("shader/sm5/shcd/fontglareps.shcd",     "PS_FontGlare",     "fontglareps.shcd"),
+        ("shader/sm5/shcd/FontPS.shcd",          "shader/sm5/shcd/fontps.shcd",          "PS_FontMain",      "fontps.shcd"),
+        ("shader/sm5/shcd/FontEmbossPS.shcd",    "shader/sm5/shcd/fontembossps.shcd",    "PS_FontMain",      "fontembossps.shcd"),
+        ("shader/sm5/shcd/FontHighlightPS.shcd", "shader/sm5/shcd/fonthighlightps.shcd", "PS_FontHighlight", "fonthighlightps.shcd"),
+        ("shader/sm5/shcd/FontEdgePS.shcd",      "shader/sm5/shcd/fontedgeps.shcd",      "PS_FontEdge",      "fontedgeps.shcd"),
+        ("shader/sm5/shcd/FontGlarePS.shcd",     "shader/sm5/shcd/fontglareps.shcd",     "PS_FontGlare",     "fontglareps.shcd"),
     ];
 
     private sealed class ShaderSlot
@@ -68,46 +68,125 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
         ID3DBlob** ppCode,
         ID3DBlob** ppErrorMsgs);
 
+    private static (string PascalPath, string LowerPath, string EntryPoint, string FileName)? MatchTargetByFileName(string fullName)
+    {
+        if (string.IsNullOrWhiteSpace(fullName)) return null;
+        int sep = fullName.LastIndexOfAny(['/', '\\']);
+        string leaf = sep >= 0 ? fullName[(sep + 1)..] : fullName;
+        foreach (var t in Targets)
+            if (leaf.Equals(t.FileName, StringComparison.OrdinalIgnoreCase))
+                return t;
+        return null;
+    }
+
     public bool TryAttach()
     {
-        if (_attached) return _slots.Count > 0;
-        _attached = true;
+        if (_attached && _slots.Count >= 5) return true;
 
         try
         {
             var rm = ResourceManager.Instance();
-            if (rm == null) { LastStatus = "ResourceManager 未就绪"; return false; }
-
-            foreach (var (path, entry, _) in Targets)
+            if (rm == null || rm->ResourceGraph == null)
             {
-                var cat = ResourceCategory.Shader;
-                uint type = SHCD_TYPE;
-                uint hash = Lumina.Misc.Crc32.Get(path);
-                var handle = (ShaderCodeResourceHandle*)rm->GetResourceSync(&cat, &type, &hash, path, null, null, 0);
-                if (handle == null || handle->Shader == null) continue;
-
-                var kps = (PixelShader*)handle->Shader;
-                nint orig = (nint)kps->DirectXObject;
-                if (orig == 0)
-                {
-                    handle->DecRef();
-                    continue;
-                }
-
-                _slots.Add(new ShaderSlot
-                {
-                    GamePath     = path,
-                    EntryPoint   = entry,
-                    Handle       = handle,
-                    KernelPs     = kps,
-                    OriginalDxPs = orig,
-                    CurrentDxPs  = orig,
-                });
+                LastStatus = "ResourceManager / ResourceGraph 未就绪";
+                DLog.Warning($"[MtsdfVectorFont] {LastStatus}");
+                return false;
             }
 
-            LastStatus = _slots.Count == 5
-                ? "已挂接 5/5 原生字体着色器（零 Hook 原子替换就绪）"
-                : $"仅找到 {_slots.Count}/5 字体着色器";
+            var seenKernelPs = new HashSet<nint>(_slots.Select(s => (nint)s.KernelPs));
+            var allFontShcdNames = new List<string>();
+
+            // Primary path: scan LIVE already-loaded ShaderCodeResourceHandles directly from ResourceGraph!
+            // Zero GetResourceSync calls -> never creates orphaned duplicate handles even when FFXIV uses PascalCase
+            // hashes ("shader/sm5/shcd/FontPS.shcd" = 0xB74B3E48) or Penumbra redirects paths!
+            ref var container = ref rm->ResourceGraph->GetContainer(ResourceCategory.Shader);
+            for (int mapIdx = 0; mapIdx < 20; mapIdx++)
+            {
+                var catMap = container.CategoryMaps[mapIdx].Value;
+                if (catMap == null) continue;
+
+                foreach (var (resType, innerMapPtr) in *catMap)
+                {
+                    if (resType != SHCD_TYPE || innerMapPtr.Value == null) continue;
+                    foreach (var (hashKey, hPtr) in *innerMapPtr.Value)
+                    {
+                        var handle = (ShaderCodeResourceHandle*)hPtr.Value;
+                        if (handle == null) continue;
+
+                        string fn = handle->ResourceHandle.FileName.ToString();
+                        if (fn.Contains("font", StringComparison.OrdinalIgnoreCase))
+                            allFontShcdNames.Add($"{fn} (hash=0x{hashKey:X8}, sh=0x{(nint)handle->Shader:X})");
+
+                        var match = MatchTargetByFileName(fn);
+                        if (match == null || handle->Shader == null) continue;
+
+                        var kps = (PixelShader*)handle->Shader;
+                        if (seenKernelPs.Contains((nint)kps)) continue;
+                        nint orig = (nint)kps->DirectXObject;
+                        if (orig == 0) continue;
+
+                        handle->IncRef(); // Hold ref safely until Dispose()
+                        seenKernelPs.Add((nint)kps);
+                        _slots.Add(new ShaderSlot
+                        {
+                            GamePath     = fn,
+                            EntryPoint   = match.Value.EntryPoint,
+                            Handle       = handle,
+                            KernelPs     = kps,
+                            OriginalDxPs = orig,
+                            CurrentDxPs  = orig,
+                        });
+                        DService.Instance().Log.Information($"[MtsdfVectorFont] Attached live {match.Value.FileName}: file='{fn}' hash=0x{hashKey:X8} kps=0x{(nint)kps:X} dxPs=0x{orig:X}");
+                    }
+                }
+            }
+
+            // Secondary read-only fallback via FindResourceHandle (NEVER GetResourceSync!) trying BOTH PascalCase and lowercase hashes
+            if (_slots.Count < 5)
+            {
+                foreach (var t in Targets)
+                {
+                    if (_slots.Any(s => MatchTargetByFileName(s.GamePath)?.FileName == t.FileName)) continue;
+                    foreach (var candidatePath in new[] { t.PascalPath, t.LowerPath })
+                    {
+                        var cat = ResourceCategory.Shader;
+                        uint type = SHCD_TYPE;
+                        uint hash = Lumina.Misc.Crc32.Get(candidatePath);
+                        var handle = (ShaderCodeResourceHandle*)rm->ResourceGraph->FindResourceHandle(&cat, &type, &hash);
+                        if (handle == null || handle->Shader == null) continue;
+
+                        var kps = (PixelShader*)handle->Shader;
+                        if (seenKernelPs.Contains((nint)kps)) break;
+                        nint orig = (nint)kps->DirectXObject;
+                        if (orig == 0) continue;
+
+                        handle->IncRef();
+                        seenKernelPs.Add((nint)kps);
+                        _slots.Add(new ShaderSlot
+                        {
+                            GamePath     = candidatePath,
+                            EntryPoint   = t.EntryPoint,
+                            Handle       = handle,
+                            KernelPs     = kps,
+                            OriginalDxPs = orig,
+                            CurrentDxPs  = orig,
+                        });
+                        DService.Instance().Log.Information($"[MtsdfVectorFont] Attached via FindResourceHandle({candidatePath}): hash=0x{hash:X8} kps=0x{(nint)kps:X} dxPs=0x{orig:X}");
+                        break;
+                    }
+                }
+            }
+
+            if (_slots.Count > 0) _attached = true;
+
+            if (_slots.Count < 5)
+            {
+                DLog.Warning($"[MtsdfVectorFont] Only attached {_slots.Count}/5 font pixel shaders! Loaded font* shcd in ResourceGraph ({allFontShcdNames.Count}): {string.Join(" | ", allFontShcdNames)}");
+            }
+
+            LastStatus = _slots.Count >= 5
+                ? $"已挂接 {_slots.Count} 个活体原生字体着色器（零 Hook 原子替换就绪）"
+                : $"仅找到 {_slots.Count}/5 字体着色器（详见 dalamud.log 诊断输出）";
             return _slots.Count > 0;
         }
         catch (Exception ex)
@@ -227,7 +306,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
         var compiled = new Dictionary<string, byte[]>();
 
         var dataMgr = DService.Instance().Data;
-        foreach (var (gamePath, entry, fileName) in Targets)
+        foreach (var (pascalPath, lowerPath, entry, fileName) in Targets)
         {
             if (!compiled.TryGetValue(entry, out var dxbc))
             {
@@ -235,12 +314,12 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                 compiled[entry] = dxbc;
             }
 
-            var tmplFile = dataMgr.GetFile(gamePath)
-                ?? throw new FileNotFoundException($"无法从游戏 sqpack 读取原版着色器模板: {gamePath}");
+            var tmplFile = dataMgr.GetFile(lowerPath) ?? dataMgr.GetFile(pascalPath)
+                ?? throw new FileNotFoundException($"无法从游戏 sqpack 读取原版着色器模板: {lowerPath}");
             byte[] tmpl = tmplFile.Data;
             int dxbcOff = FindBytes(tmpl, "DXBC"u8);
             if (dxbcOff != 0x4C)
-                throw new InvalidDataException($"{gamePath} 模板 DXBC 偏移异常: 0x{dxbcOff:X}");
+                throw new InvalidDataException($"{fileName} 模板 DXBC 偏移异常: 0x{dxbcOff:X}");
 
             int oldDxbcSz = BitConverter.ToInt32(tmpl, dxbcOff + 24);
             byte[] header = tmpl[..dxbcOff];

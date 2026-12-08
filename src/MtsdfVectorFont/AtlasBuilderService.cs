@@ -22,15 +22,116 @@ internal sealed class AtlasBuilderService
     public float  Progress    { get; private set; }
     public string StatusText  { get; private set; } = "就绪";
 
-    public static string? LocateMsdfAtlasGen()
+    /// <summary>
+    /// Multi-tier msdf-atlas-gen.exe locator that works cleanly even when DailyRoutines loads this DLL
+    /// via AssemblyLoadContext.LoadFromStream (where Assembly.Location is empty!).
+    /// </summary>
+    public static (string? ExePath, List<string> Searched) LocateMsdfAtlasGen(MtsdfConfig? cfg = null, string? moduleConfigDir = null)
     {
-        string? asmDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-        var candidates = new[]
+        var searched = new List<string>();
+        var candidateDirs = new List<string>();
+
+        void AddDir(string? d)
         {
-            asmDir != null ? Path.Combine(asmDir, "msdf-atlas-gen.exe") : "",
-            asmDir != null ? Path.Combine(asmDir, "tools", "msdf-atlas-gen.exe") : "",
-        };
-        return candidates.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
+            if (string.IsNullOrWhiteSpace(d)) return;
+            try
+            {
+                string full = Path.GetFullPath(d.Trim());
+                if (!candidateDirs.Contains(full, StringComparer.OrdinalIgnoreCase))
+                    candidateDirs.Add(full);
+            }
+            catch { }
+        }
+
+        // Tier 1: User explicit override in config (accepts either direct .exe path or folder containing it)
+        if (!string.IsNullOrWhiteSpace(cfg?.MsdfAtlasGenPath))
+        {
+            string raw = cfg.MsdfAtlasGenPath.Trim().Trim('"');
+            if (File.Exists(raw) && raw.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return (raw, searched);
+            if (Directory.Exists(raw))
+                AddDir(raw);
+            else
+                searched.Add(raw);
+        }
+
+        // Tier 2: Read DailyRoutines.json ModuleLocal entries (finds the exact folder where MtsdfVectorFont.dll sits!)
+        var drJsonPaths = new List<string>();
+        string? cfgRoot = PenumbraBridge.GetPluginConfigsDir();
+        if (cfgRoot != null) drJsonPaths.Add(Path.Combine(cfgRoot, "DailyRoutines.json"));
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        drJsonPaths.Add(Path.Combine(appData, "XIVLauncherCN", "pluginConfigs", "DailyRoutines.json"));
+        drJsonPaths.Add(Path.Combine(appData, "XIVLauncher",   "pluginConfigs", "DailyRoutines.json"));
+
+        var selfDllDirs  = new List<string>();
+        var otherDllDirs = new List<string>();
+        foreach (var jp in drJsonPaths.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!File.Exists(jp)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(jp));
+                if (!doc.RootElement.TryGetProperty("ModuleLocal", out var ml)) continue;
+                var items = ml.ValueKind == JsonValueKind.Array ? ml :
+                            (ml.ValueKind == JsonValueKind.Object && ml.TryGetProperty("$values", out var vals) ? vals : default);
+                if (items.ValueKind != JsonValueKind.Array) continue;
+
+                foreach (var entry in items.EnumerateArray())
+                {
+                    string? itemPath = entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("Item1", out var i1)
+                        ? i1.GetString() : (entry.ValueKind == JsonValueKind.String ? entry.GetString() : null);
+                    if (string.IsNullOrWhiteSpace(itemPath)) continue;
+                    string? dir = Directory.Exists(itemPath) ? itemPath : Path.GetDirectoryName(itemPath);
+                    if (string.IsNullOrWhiteSpace(dir)) continue;
+                    if (itemPath.Contains("MtsdfVectorFont", StringComparison.OrdinalIgnoreCase))
+                        selfDllDirs.Add(dir);
+                    else
+                        otherDllDirs.Add(dir);
+                }
+            }
+            catch (Exception ex)
+            {
+                DLog.Warning($"[MtsdfVectorFont] Parse {jp} ModuleLocal failed: {ex.Message}");
+            }
+        }
+        foreach (var d in selfDllDirs)  AddDir(d);
+        foreach (var d in otherDllDirs) AddDir(d);
+
+        // Tier 3: Module / Plugin config directories & DailyRoutines ModulesLocal folder
+        AddDir(moduleConfigDir);
+        try { AddDir(DService.Instance().PI.GetPluginConfigDirectory()); } catch { }
+        if (cfgRoot != null)
+        {
+            AddDir(Path.Combine(cfgRoot, "DailyRoutines", "ModulesLocal"));
+            AddDir(Path.Combine(cfgRoot, "DailyRoutines"));
+        }
+
+        // Tier 4: Assembly location (if not LoadFromStream), AppContext.BaseDirectory, ProcessPath dir
+        try
+        {
+            string loc = Assembly.GetExecutingAssembly().Location;
+            if (!string.IsNullOrWhiteSpace(loc)) AddDir(Path.GetDirectoryName(loc));
+        }
+        catch { }
+        AddDir(AppContext.BaseDirectory);
+        try
+        {
+            string? proc = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(proc)) AddDir(Path.GetDirectoryName(proc));
+        }
+        catch { }
+
+        foreach (var dir in candidateDirs)
+        {
+            foreach (var sub in new[] { "msdf-atlas-gen.exe", Path.Combine("tools", "msdf-atlas-gen.exe") })
+            {
+                string full = Path.Combine(dir, sub);
+                searched.Add(full);
+                if (File.Exists(full))
+                    return (full, searched);
+            }
+        }
+        return (null, searched);
     }
 
     /// <summary>
@@ -38,11 +139,15 @@ internal sealed class AtlasBuilderService
     /// Probes 11 representative chars from CJK + Latin fonts and computes mathematically exact
     /// LatinSize, LatinYOffset, BracketYOffset, and ColonYOffset for ANY font pairing!
     /// </summary>
-    public async Task<(bool Ok, string Summary)> CalibrateOpticalAlignmentAsync(MtsdfConfig cfg)
+    public async Task<(bool Ok, string Summary)> CalibrateOpticalAlignmentAsync(MtsdfConfig cfg, string? moduleConfigDir = null)
     {
         if (IsBusy) return (false, "当前有任务正在运行");
-        string? exe = LocateMsdfAtlasGen();
-        if (exe == null) return (false, "未找到 msdf-atlas-gen.exe（请放在模块 DLL 同目录下）");
+        var (exe, searched) = LocateMsdfAtlasGen(cfg, moduleConfigDir);
+        if (exe == null)
+        {
+            DLog.Warning($"[MtsdfVectorFont] msdf-atlas-gen.exe not found. Searched: {string.Join(" ; ", searched)}");
+            return (false, "未找到 msdf-atlas-gen.exe，请在下方手动指定路径或将其放在模块 DLL 同目录下");
+        }
         if (!File.Exists(cfg.CjkFontPath))   return (false, "中文主字体文件不存在");
         if (!File.Exists(cfg.LatinFontPath)) return (false, "西文/数字副字体文件不存在");
 
@@ -147,11 +252,15 @@ internal sealed class AtlasBuilderService
     /// Full Unified 48pt GPU MTSDF Generator (yo=0, horizontal symmetry, 1:1 vanilla symbols from Lumina sqpack)
     /// -> writes Penumbra v4 Mod directly into Penumbra's ModDirectory and auto-registers via IPC!
     /// </summary>
-    public async Task<(bool Ok, string Message)> BuildAndDeployAsync(MtsdfConfig cfg, bool autoRegisterPenumbra, CancellationToken ct = default)
+    public async Task<(bool Ok, string Message)> BuildAndDeployAsync(MtsdfConfig cfg, bool autoRegisterPenumbra, string? moduleConfigDir = null, CancellationToken ct = default)
     {
         if (IsBusy) return (false, "正在构建中，请稍候");
-        string? exe = LocateMsdfAtlasGen();
-        if (exe == null) return (false, "未找到 msdf-atlas-gen.exe，请确保它与 MtsdfVectorFont.dll 在同一目录");
+        var (exe, searched) = LocateMsdfAtlasGen(cfg, moduleConfigDir);
+        if (exe == null)
+        {
+            DLog.Warning($"[MtsdfVectorFont] msdf-atlas-gen.exe not found. Searched: {string.Join(" ; ", searched)}");
+            return (false, "未找到 msdf-atlas-gen.exe，请在界面中点击「浏览选择 exe」指定路径");
+        }
         if (!File.Exists(cfg.CjkFontPath))   return (false, $"中文主字体不存在: {cfg.CjkFontPath}");
         if (!File.Exists(cfg.LatinFontPath)) return (false, $"西文副字体不存在: {cfg.LatinFontPath}");
 
@@ -226,7 +335,7 @@ internal sealed class AtlasBuilderService
                     Name        = "FFXIV 4K MTSDF Vector Font (DR LocalModule)",
                     Author      = "MtsdfVectorFont DR Module + msdf-atlas-gen",
                     Description = $"Unified 48pt GPU MTSDF ({Path.GetFileNameWithoutExtension(cfg.CjkFontPath)} + {Path.GetFileNameWithoutExtension(cfg.LatinFontPath)}), yo=0, {pageCount}x 4K pages.",
-                    Version     = "2.2.0",
+                    Version     = "2.2.1",
                     ModTags     = new[] { "Ui", "Font", "MTSDF", "4K" },
                     DefaultData = new { Files = modFiles }
                 };
@@ -239,7 +348,7 @@ internal sealed class AtlasBuilderService
                 if (autoRegisterPenumbra)
                 {
                     StatusText = "正在通过 Penumbra IPC 自动注册并启用 Mod...";
-                    var (_, ipcMsg) = PenumbraBridge.RegisterAndEnableMod(cfg.ModFolderName, 50);
+                    var (_, ipcMsg) = PenumbraBridge.RegisterAndEnableMod(cfg.ModFolderName, cfg.IncludeShcdInMod, 50);
                     finalMsg += "\n" + ipcMsg;
                 }
 

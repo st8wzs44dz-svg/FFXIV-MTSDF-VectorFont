@@ -29,6 +29,26 @@ internal static class PenumbraBridge
         }
     }
 
+    /// <summary>Resolve the active XIVLauncher/XIVLauncherCN pluginConfigs root dynamically (supports CN, Global, and custom roamingPath).</summary>
+    public static string? GetPluginConfigsDir()
+    {
+        try
+        {
+            var piDir = DService.Instance().PI.ConfigDirectory;
+            if (piDir?.Parent != null && Directory.Exists(piDir.Parent.FullName))
+                return piDir.Parent.FullName;
+        }
+        catch { }
+
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        foreach (var launcher in new[] { "XIVLauncherCN", "XIVLauncher" })
+        {
+            string p = Path.Combine(appData, launcher, "pluginConfigs");
+            if (Directory.Exists(p)) return p;
+        }
+        return null;
+    }
+
     public static string? GetModDirectory()
     {
         try
@@ -38,24 +58,44 @@ internal static class PenumbraBridge
             if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
                 return dir;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] Penumbra.GetModDirectory IPC fallback: {ex.Message}");
+        }
 
         // Fallback: read Penumbra config JSON directly
         try
         {
-            string pcfg = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "XIVLauncherCN", "pluginConfigs", "Penumbra", "config", "penumbra.json");
-            if (File.Exists(pcfg))
+            string? cfgRoot = GetPluginConfigsDir();
+            if (cfgRoot != null)
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(pcfg));
-                if (doc.RootElement.TryGetProperty("ModDirectory", out var md))
+                string pcfg = Path.Combine(cfgRoot, "Penumbra", "config", "penumbra.json");
+                if (File.Exists(pcfg))
                 {
-                    string? dir = md.GetString();
-                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-                        return dir;
+                    using var doc = JsonDocument.Parse(File.ReadAllText(pcfg));
+                    if (doc.RootElement.TryGetProperty("ModDirectory", out var md))
+                    {
+                        string? dir = md.GetString();
+                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                            return dir;
+                    }
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] Read penumbra.json failed: {ex.Message}");
+        }
+        return null;
+    }
+
+    public static (Guid Id, string Name)? GetCollectionByType(byte collectionType)
+    {
+        try
+        {
+            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
+            var col = getCol.InvokeFunc(collectionType);
+            if (col.HasValue && col.Value.Item1 != Guid.Empty) return col.Value;
         }
         catch { }
         return null;
@@ -63,46 +103,70 @@ internal static class PenumbraBridge
 
     public static (Guid Id, string Name)? GetTargetCollection()
     {
-        try
-        {
-            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
-            var iface = getCol.InvokeFunc(COLLECTION_INTERFACE);
-            if (iface.HasValue && iface.Value.Item1 != Guid.Empty) return iface.Value;
-            var cur = getCol.InvokeFunc(COLLECTION_CURRENT);
-            if (cur.HasValue && cur.Value.Item1 != Guid.Empty) return cur.Value;
-            var def = getCol.InvokeFunc(COLLECTION_DEFAULT);
-            if (def.HasValue && def.Value.Item1 != Guid.Empty) return def.Value;
-        }
-        catch { }
-        return null;
+        return GetCollectionByType(COLLECTION_INTERFACE)
+            ?? GetCollectionByType(COLLECTION_CURRENT)
+            ?? GetCollectionByType(COLLECTION_DEFAULT);
     }
 
-    /// <summary>Register / reload our generated mod in Penumbra and auto-enable it with highest priority in Interface collection.</summary>
-    public static (bool Ok, string Message) RegisterAndEnableMod(string modFolderName, int desiredPriority = 50)
+    public static string GetPenumbraStatusSummary()
+    {
+        if (!IsPenumbraAvailable()) return "Penumbra 未启用或未响应 IPC";
+        var iface = GetCollectionByType(COLLECTION_INTERFACE);
+        var def   = GetCollectionByType(COLLECTION_DEFAULT);
+        string iStr = iface.HasValue ? iface.Value.Name : "未设置";
+        string dStr = def.HasValue   ? def.Value.Name   : "空 (None)";
+        return $"Penumbra 已连接 · Interface=[{iStr}] · Default=[{dStr}]";
+    }
+
+    /// <summary>
+    /// Register / reload our generated mod in Penumbra and auto-enable it with highest priority
+    /// in BOTH Interface (fonts) AND Default (boot-time .shcd shaders, when Default is non-empty!).
+    /// </summary>
+    public static (bool Ok, string Message) RegisterAndEnableMod(string modFolderName, bool includeShcd = true, int desiredPriority = 50)
     {
         try
         {
             var pi = DService.Instance().PI;
 
-            // 1. AddMod or ReloadMod
             var addMod    = pi.GetIpcSubscriber<string, int>("Penumbra.AddMod.V5");
             var reloadMod = pi.GetIpcSubscriber<string, string, int>("Penumbra.ReloadMod.V5");
             int ecAdd = addMod.InvokeFunc(modFolderName);
             int ecRel = reloadMod.InvokeFunc(modFolderName, string.Empty);
 
-            // 2. Enable in Interface (fallback Current/Default) collection and boost priority
-            var target = GetTargetCollection();
-            if (target == null)
+            var ifaceCol = GetTargetCollection();
+            if (ifaceCol == null)
+            {
+                DLog.Warning($"[MtsdfVectorFont] Penumbra AddMod={ecAdd} Reload={ecRel}, no active Interface/Current/Default collection found.");
                 return (true, $"已注册 Mod ({modFolderName})，但未检测到活动合集，请在 Penumbra 中手动启用。");
+            }
 
             var setMod  = pi.GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
             var setPrio = pi.GetIpcSubscriber<Guid, string, string, int, int>("Penumbra.TrySetModPriority.V5");
 
-            int ecEnable = setMod.InvokeFunc(target.Value.Id, modFolderName, string.Empty, true);
-            int ecPrio   = setPrio.InvokeFunc(target.Value.Id, modFolderName, string.Empty, desiredPriority);
+            int ecEnable = setMod.InvokeFunc(ifaceCol.Value.Id, modFolderName, string.Empty, true);
+            int ecPrio   = setPrio.InvokeFunc(ifaceCol.Value.Id, modFolderName, string.Empty, desiredPriority);
+            var enabledCols = new List<string> { $"{ifaceCol.Value.Name}(Interface)" };
 
-            DLog.Debug($"[MtsdfVectorFont] Penumbra IPC: add={ecAdd} reload={ecRel} enable={ecEnable} prio={ecPrio} col={target.Value.Name}");
-            return (true, $"已自动部署并启用至 Penumbra [{target.Value.Name}] 合集（优先级 {desiredPriority}），重启游戏即生效！");
+            // Also auto-enable in Default collection if non-empty & distinct, so boot-time .shcd shaders load even on Login Screen!
+            int ecDefEnable = -1, ecDefPrio = -1;
+            var defCol = GetCollectionByType(COLLECTION_DEFAULT);
+            if (includeShcd && defCol.HasValue && defCol.Value.Id != ifaceCol.Value.Id)
+            {
+                ecDefEnable = setMod.InvokeFunc(defCol.Value.Id, modFolderName, string.Empty, true);
+                ecDefPrio   = setPrio.InvokeFunc(defCol.Value.Id, modFolderName, string.Empty, desiredPriority);
+                if (ecDefEnable is 0 or 1)
+                    enabledCols.Add($"{defCol.Value.Name}(Default)");
+            }
+
+            DService.Instance().Log.Information($"[MtsdfVectorFont] Penumbra IPC: add={ecAdd} reload={ecRel} iface({ifaceCol.Value.Name})=[en={ecEnable},prio={ecPrio}] def({defCol?.Name ?? "None"})=[en={ecDefEnable},prio={ecDefPrio}]");
+
+            if (ecEnable is not (0 or 1))
+                return (false, $"Penumbra 启用失败 (ec={ecEnable})，请在 Penumbra 手动刷新并启用 {modFolderName}。");
+
+            string extra = (!defCol.HasValue)
+                ? "（检测到 Penumbra Default 合集为空，进游戏后将由本模块实时 DX11 着色器自动接管渲染）"
+                : "";
+            return (true, $"已自动部署并启用至 Penumbra [{string.Join(" + ", enabledCols)}]（优先级 {desiredPriority}），重启游戏即生效！{extra}");
         }
         catch (Exception ex)
         {
@@ -121,9 +185,9 @@ internal static class PenumbraBridge
             var target = GetTargetCollection();
             if (string.IsNullOrWhiteSpace(modRoot) || target == null) return result;
 
-            string colFile = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "XIVLauncherCN", "pluginConfigs", "Penumbra", "collections", $"{target.Value.Id}.json");
+            string? cfgRoot = GetPluginConfigsDir();
+            if (cfgRoot == null) return result;
+            string colFile = Path.Combine(cfgRoot, "Penumbra", "collections", $"{target.Value.Id}.json");
             if (!File.Exists(colFile)) return result;
 
             using var colDoc = JsonDocument.Parse(File.ReadAllText(colFile));

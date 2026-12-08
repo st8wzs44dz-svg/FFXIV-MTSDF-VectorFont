@@ -39,10 +39,17 @@
 1. 前往右侧 **[Releases](../../releases)** 下载最新 `MtsdfVectorFont_DR_LocalModule_v*.zip`（不到 1 MB），解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 在同一文件夹）。
 2. 在游戏内打开 **DailyRoutines** → **本地模块（LocalModules）** → 添加 `MtsdfVectorFont.dll` 并启用。
 3. 在 DailyRoutines 的 **界面（Interface）** 分类中打开 **「4K MTSDF 矢量字体引擎」**：
+   * 确认顶部显示 **`● 生成器已定位`**（若把 `msdf-atlas-gen.exe` 放在其他路径，也可直接点右侧 **`浏览选择 exe...`** 手动指定）；
    * 下拉选择你喜欢的 **中文主字体** 和 **西文/数字副字体**（推荐搭配：`HONOR Sans CN DemiBold` + `Google Sans SemiBold TNum`）；
    * 点击 **「一键智能对齐中英基线 (0.2秒)」**；
-   * 点击 **「一键生成 4K MTSDF 字库并自动配置 Penumbra」**（约 50 秒）；
+   * 点击 **「一键生成 4K MTSDF 字库并自动配置 Penumbra」**（约 50 秒，自动同时启用至 Penumbra `Interface` 与非空 `Default` 合集）；
    * **重启一次游戏**生效；之后随时在游戏内实时拉动 4 根滑块微调字重、描边和 Gamma！
+
+### 常见问题（FAQ）
+* **Q：重启游戏后文字糊成红色/灰色发光方块？**
+  * 说明当前加载了 MTSDF 图集但未运行 MTSDF 着色器。请更新至 **`v2.2.1+`**（已修复 `ResourceGraph` 大小写哈希导致的实时 Shader 挂接失效，并自动同步配置 Penumbra `Default` 合集）。如果仍异常，请确认模块已启用且顶部显示 `实时 MTSDF 生效中 (5/5)`，或点击 **`重新挂接 Shader`**。
+* **Q：提示找不到 `msdf-atlas-gen.exe`？**
+  * DailyRoutines 通过 `LoadFromStream` 加载本地 DLL，`v2.2.1+` 已改为自动解析 `DailyRoutines.json` 中的 `ModuleLocal` 路径定位同目录 `.exe`，也支持在界面里直接点击 **`浏览选择 exe...`** 手动选择。
 
 ---
 

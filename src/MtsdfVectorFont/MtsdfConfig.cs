@@ -33,9 +33,10 @@ public sealed class MtsdfConfig : ModuleConfig
     public bool PreserveDecorativeSymbols { get; set; } = true; // ■ ★ ☆ ※ ♪ ♥ ♦ ♠ ♣ + geometric/box
     public bool PreserveCircledAndRoman   { get; set; } = true; // ①..⑳ ❶..❾ Ⅰ..Ⅹ
 
-    // --- Penumbra Mod Export ---
-    public string ModFolderName   { get; set; } = "FFXIV_MTSDF_4K_VectorFont";
+    // --- Penumbra Mod Export & Tool Path ---
+    public string ModFolderName    { get; set; } = "FFXIV_MTSDF_4K_VectorFont";
     public bool   IncludeShcdInMod { get; set; } = true; // Also write compiled .shcd into Penumbra mod for zero-hook fallback
+    public string MsdfAtlasGenPath { get; set; } = string.Empty; // Optional manual override for msdf-atlas-gen.exe
 
     private static string DetectDefaultFont(params string[] candidates)
     {

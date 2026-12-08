@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 using DailyRoutines.Module.Abstractions;
 using DailyRoutines.Module.Enums;
 using DailyRoutines.Module.Models;
@@ -40,11 +42,13 @@ public sealed class MtsdfVectorFont : ModuleBase
     private List<SystemFontEntry> _fonts = new();
     private List<FontConflictInfo> _conflicts = new();
 
-    private string _cjkSearch   = string.Empty;
-    private string _latSearch   = string.Empty;
-    private string _noticeMsg   = string.Empty;
-    private bool   _noticeIsErr = false;
-    private bool   _shaderDirty = false;
+    private string  _cjkSearch       = string.Empty;
+    private string  _latSearch       = string.Empty;
+    private string  _noticeMsg       = string.Empty;
+    private bool    _noticeIsErr     = false;
+    private bool    _shaderDirty     = false;
+    private string? _resolvedExePath = null;
+    private string  _penumbraSummary = string.Empty;
     private readonly Stopwatch _debounceSw = new();
 
     protected override void Init()
@@ -53,7 +57,7 @@ public sealed class MtsdfVectorFont : ModuleBase
         _shader  = new Dx11ShaderHotSwap();
         _builder = new AtlasBuilderService();
         _fonts   = SystemFontScanner.ScanInstalledFonts();
-        _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
+        RefreshEnvironmentState();
 
         DService.Instance().Framework.Update += OnFrameworkUpdate;
 
@@ -64,7 +68,15 @@ public sealed class MtsdfVectorFont : ModuleBase
                 _shader.ApplyParameters(_cfg);
         });
 
-        DLog.Debug("[MtsdfVectorFont] 模块已初始化");
+        DService.Instance().Log.Information($"[MtsdfVectorFont] v2.2.1 初始化完成 · exe='{_resolvedExePath ?? "NOT_FOUND"}' · {_penumbraSummary}");
+    }
+
+    private void RefreshEnvironmentState()
+    {
+        var (exe, _) = AtlasBuilderService.LocateMsdfAtlasGen(_cfg, ConfigDirectoryPath);
+        _resolvedExePath = exe;
+        _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
+        _penumbraSummary = PenumbraBridge.GetPenumbraStatusSummary();
     }
 
     protected override void Uninit()
@@ -113,6 +125,16 @@ public sealed class MtsdfVectorFont : ModuleBase
             _cfg.EnableLiveShader = enableLive;
             MarkShaderDirty();
         }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("重新挂接 Shader"))
+        {
+            DService.Instance().Framework.RunOnFrameworkThread(() =>
+            {
+                if (_shader != null && _shader.TryAttach())
+                    _shader.ApplyParameters(_cfg);
+            });
+        }
+        ImGui.TextColored(dim, $"  {_penumbraSummary}");
 
         // --- Conflict Warning Banner (if any other enabled mod touches chnaxis_*) ---
         if (_conflicts.Count > 0)
@@ -198,15 +220,39 @@ public sealed class MtsdfVectorFont : ModuleBase
         // --- 3. Graphical Font Picker + 0.2s Auto Optical Baseline Alignment ---
         ImGui.TextColored(new Vector4(0.55f, 0.82f, 1.0f, 1f), "二、字体选择与一键生成 4K MTSDF 字库");
 
+        // --- msdf-atlas-gen.exe locator & manual picker (handles LoadFromStream!) ---
+        if (!string.IsNullOrWhiteSpace(_resolvedExePath))
+        {
+            ImGui.TextColored(green, $"● 生成器已定位: {_resolvedExePath}");
+        }
+        else
+        {
+            ImGui.TextColored(red, "● 未自动检测到 msdf-atlas-gen.exe，请点击右侧按钮手动指定路径：");
+        }
+        string exeInput = _cfg.MsdfAtlasGenPath;
+        ImGui.SetNextItemWidth(380);
+        if (ImGui.InputText("msdf-atlas-gen 路径 (留空自动查找)", ref exeInput, 512))
+        {
+            _cfg.MsdfAtlasGenPath = exeInput;
+            SaveConfig(_cfg);
+            var (found, _) = AtlasBuilderService.LocateMsdfAtlasGen(_cfg, ConfigDirectoryPath);
+            _resolvedExePath = found;
+        }
+        ImGui.SameLine();
+        if (ImGui.SmallButton("浏览选择 exe..."))
+        {
+            PickMsdfExeAsync();
+        }
+
         string cjkPath = _cfg.CjkFontPath;
         if (DrawFontPicker("中文主字体", ref cjkPath, ref _cjkSearch)) { _cfg.CjkFontPath = cjkPath; SaveConfig(_cfg); }
         string latPath = _cfg.LatinFontPath;
         if (DrawFontPicker("西文/数字副字体", ref latPath, ref _latSearch)) { _cfg.LatinFontPath = latPath; SaveConfig(_cfg); }
 
-        if (ImGui.SmallButton("刷新系统字体列表"))
+        if (ImGui.SmallButton("刷新环境与字体列表"))
         {
             _fonts = SystemFontScanner.ScanInstalledFonts();
-            _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
+            RefreshEnvironmentState();
             SetNotice($"已扫描到 {_fonts.Count} 个本机字体。", false);
         }
         ImGui.SameLine();
@@ -217,7 +263,7 @@ public sealed class MtsdfVectorFont : ModuleBase
         {
             _ = Task.Run(async () =>
             {
-                var (ok, msg) = await _builder.CalibrateOpticalAlignmentAsync(_cfg);
+                var (ok, msg) = await _builder.CalibrateOpticalAlignmentAsync(_cfg, ConfigDirectoryPath);
                 if (ok) SaveConfig(_cfg);
                 SetNotice(msg, !ok);
             });
@@ -233,8 +279,8 @@ public sealed class MtsdfVectorFont : ModuleBase
             SaveConfig(_cfg);
             _ = Task.Run(async () =>
             {
-                var (ok, msg) = await _builder.BuildAndDeployAsync(_cfg, autoRegisterPenumbra: true);
-                _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
+                var (ok, msg) = await _builder.BuildAndDeployAsync(_cfg, autoRegisterPenumbra: true, moduleConfigDir: ConfigDirectoryPath);
+                RefreshEnvironmentState();
                 SetNotice(msg, !ok);
             });
         }
@@ -368,6 +414,36 @@ public sealed class MtsdfVectorFont : ModuleBase
             ImGui.EndCombo();
         }
         return changed;
+    }
+
+    private void PickMsdfExeAsync()
+    {
+        var t = new Thread(() =>
+        {
+            try
+            {
+                using var dlg = new OpenFileDialog
+                {
+                    Title  = "选择 msdf-atlas-gen.exe",
+                    Filter = "msdf-atlas-gen.exe|msdf-atlas-gen.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*",
+                    CheckFileExists = true
+                };
+                if (dlg.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
+                {
+                    _cfg.MsdfAtlasGenPath = dlg.FileName;
+                    SaveConfig(_cfg);
+                    _resolvedExePath = dlg.FileName;
+                    SetNotice($"已手动指定生成器路径: {dlg.FileName}", false);
+                }
+            }
+            catch (Exception ex)
+            {
+                SetNotice($"打开文件选择框失败: {ex.Message}", true);
+            }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.IsBackground = true;
+        t.Start();
     }
 
     private void SetNotice(string msg, bool isErr)
