@@ -1,0 +1,26 @@
+# Build artifacts
+bin/
+obj/
+dist/
+*.dll
+*.pdb
+*.exe
+*.zip
+*.pmp
+
+# Visual Studio / Rider / VS Code
+.vs/
+.idea/
+*.user
+*.suo
+
+# Never commit copyrighted fonts or game assets
+*.ttf
+*.otf
+*.ttc
+*.tex
+*.fdt
+*.shcd
+*.shpk
+*.rgba
+*.cso

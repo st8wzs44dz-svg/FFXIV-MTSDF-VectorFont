@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>MtsdfVectorFont</AssemblyName>
+    <RootNamespace>DailyRoutines.ModulesLocal</RootNamespace>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Optimize>true</Optimize>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <DalamudHooksDir Condition="'$(DalamudHooksDir)' == ''">$(APPDATA)\XIVLauncherCN\addon\Hooks\dev</DalamudHooksDir>
+    <DailyRoutinesDevDir Condition="'$(DailyRoutinesDevDir)' == ''">$(APPDATA)\XIVLauncherCN\pluginConfigs\DailyRoutines\Dev</DailyRoutinesDevDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Dalamud"><HintPath>$(DalamudHooksDir)\Dalamud.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Dalamud.Bindings.ImGui"><HintPath>$(DalamudHooksDir)\Dalamud.Bindings.ImGui.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="FFXIVClientStructs"><HintPath>$(DalamudHooksDir)\FFXIVClientStructs.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="InteropGenerator.Runtime"><HintPath>$(DalamudHooksDir)\InteropGenerator.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Lumina"><HintPath>$(DalamudHooksDir)\Lumina.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="TerraFX.Interop.Windows"><HintPath>$(DalamudHooksDir)\TerraFX.Interop.Windows.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Newtonsoft.Json"><HintPath>$(DalamudHooksDir)\Newtonsoft.Json.dll</HintPath><Private>false</Private></Reference>
+
+    <Reference Include="DailyRoutines"><HintPath>$(DailyRoutinesDevDir)\DailyRoutines.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="DailyRoutines.Common"><HintPath>$(DailyRoutinesDevDir)\DailyRoutines.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="OmenTools"><HintPath>$(DailyRoutinesDevDir)\OmenTools.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+</Project>
