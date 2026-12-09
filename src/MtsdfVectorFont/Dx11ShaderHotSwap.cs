@@ -26,23 +26,30 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
 {
     private const uint SHCD_TYPE = 0x73686364; // 'shcd'
 
-    private static readonly (string PascalPath, string LowerPath, string EntryPoint, string FileName)[] Targets =
+    private static readonly (string PascalPath, string LowerPath, string EntryPoint, string FileName, bool IsVs)[] Targets =
     [
-        ("shader/sm5/shcd/FontPS.shcd",          "shader/sm5/shcd/fontps.shcd",          "PS_FontMain",      "fontps.shcd"),
-        ("shader/sm5/shcd/FontEmbossPS.shcd",    "shader/sm5/shcd/fontembossps.shcd",    "PS_FontMain",      "fontembossps.shcd"),
-        ("shader/sm5/shcd/FontHighlightPS.shcd", "shader/sm5/shcd/fonthighlightps.shcd", "PS_FontHighlight", "fonthighlightps.shcd"),
-        ("shader/sm5/shcd/FontEdgePS.shcd",      "shader/sm5/shcd/fontedgeps.shcd",      "PS_FontEdge",      "fontedgeps.shcd"),
-        ("shader/sm5/shcd/FontGlarePS.shcd",     "shader/sm5/shcd/fontglareps.shcd",     "PS_FontGlare",     "fontglareps.shcd"),
+        ("shader/sm5/shcd/FontPS.shcd",          "shader/sm5/shcd/fontps.shcd",          "PS_FontMain",      "fontps.shcd",          false),
+        ("shader/sm5/shcd/FontEmbossPS.shcd",    "shader/sm5/shcd/fontembossps.shcd",    "PS_FontMain",      "fontembossps.shcd",    false),
+        ("shader/sm5/shcd/FontHighlightPS.shcd", "shader/sm5/shcd/fonthighlightps.shcd", "PS_FontHighlight", "fonthighlightps.shcd", false),
+        ("shader/sm5/shcd/FontEdgePS.shcd",      "shader/sm5/shcd/fontedgeps.shcd",      "PS_FontEdge",      "fontedgeps.shcd",      false),
+        ("shader/sm5/shcd/FontGlarePS.shcd",     "shader/sm5/shcd/fontglareps.shcd",     "PS_FontGlare",     "fontglareps.shcd",     false),
+        ("shader/sm5/shcd/FontVS.shcd",          "shader/sm5/shcd/fontvs.shcd",          "VS_FontMain",      "fontvs.shcd",          true),
+        ("shader/sm5/shcd/FontEmbossVS.shcd",    "shader/sm5/shcd/fontembossvs.shcd",    "VS_FontMain",      "fontembossvs.shcd",    true),
+        ("shader/sm5/shcd/FontHighlightVS.shcd", "shader/sm5/shcd/fonthighlightvs.shcd", "VS_FontMain",      "fonthighlightvs.shcd", true),
+        ("shader/sm5/shcd/FontEdgeVS.shcd",      "shader/sm5/shcd/fontedgevs.shcd",      "VS_FontEdge",      "fontedgevs.shcd",      true),
+        ("shader/sm5/shcd/FontGlareVS.shcd",     "shader/sm5/shcd/fontglarevs.shcd",     "VS_FontEdge",      "fontglarevs.shcd",     true),
     ];
 
     private sealed class ShaderSlot
     {
         public required string GamePath;
         public required string EntryPoint;
+        public bool IsVs;
         public ShaderCodeResourceHandle* Handle;
         public PixelShader* KernelPs;
-        public nint OriginalDxPs;
-        public nint CurrentDxPs;
+        public VertexShader* KernelVs;
+        public nint OriginalDxObj;
+        public nint CurrentDxObj;
     }
 
     private readonly List<ShaderSlot> _slots = new();
@@ -68,7 +75,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
         ID3DBlob** ppCode,
         ID3DBlob** ppErrorMsgs);
 
-    private static (string PascalPath, string LowerPath, string EntryPoint, string FileName)? MatchTargetByFileName(string fullName)
+    private static (string PascalPath, string LowerPath, string EntryPoint, string FileName, bool IsVs)? MatchTargetByFileName(string fullName)
     {
         if (string.IsNullOrWhiteSpace(fullName)) return null;
         int sep = fullName.LastIndexOfAny(['/', '\\']);
@@ -81,7 +88,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
 
     public bool TryAttach()
     {
-        if (_attached && _slots.Count >= 5) return true;
+        if (_attached && _slots.Count >= Targets.Length) return true;
 
         try
         {
@@ -93,12 +100,10 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                 return false;
             }
 
-            var seenKernelPs = new HashSet<nint>(_slots.Select(s => (nint)s.KernelPs));
+            var seenKernel = new HashSet<nint>(_slots.Select(s => s.IsVs ? (nint)s.KernelVs : (nint)s.KernelPs));
             var allFontShcdNames = new List<string>();
 
             // Primary path: scan LIVE already-loaded ShaderCodeResourceHandles directly from ResourceGraph!
-            // Zero GetResourceSync calls -> never creates orphaned duplicate handles even when FFXIV uses PascalCase
-            // hashes ("shader/sm5/shcd/FontPS.shcd" = 0xB74B3E48) or Penumbra redirects paths!
             ref var container = ref rm->ResourceGraph->GetContainer(ResourceCategory.Shader);
             for (int mapIdx = 0; mapIdx < 20; mapIdx++)
             {
@@ -120,29 +125,55 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                         var match = MatchTargetByFileName(fn);
                         if (match == null || handle->Shader == null) continue;
 
-                        var kps = (PixelShader*)handle->Shader;
-                        if (seenKernelPs.Contains((nint)kps)) continue;
-                        nint orig = (nint)kps->DirectXObject;
-                        if (orig == 0) continue;
+                        nint shPtr = (nint)handle->Shader;
+                        if (seenKernel.Contains(shPtr)) continue;
 
-                        handle->IncRef(); // Hold ref safely until Dispose()
-                        seenKernelPs.Add((nint)kps);
-                        _slots.Add(new ShaderSlot
+                        if (match.Value.IsVs)
                         {
-                            GamePath     = fn,
-                            EntryPoint   = match.Value.EntryPoint,
-                            Handle       = handle,
-                            KernelPs     = kps,
-                            OriginalDxPs = orig,
-                            CurrentDxPs  = orig,
-                        });
-                        DService.Instance().Log.Information($"[MtsdfVectorFont] Attached live {match.Value.FileName}: file='{fn}' hash=0x{hashKey:X8} kps=0x{(nint)kps:X} dxPs=0x{orig:X}");
+                            var kvs = (VertexShader*)handle->Shader;
+                            nint orig = (nint)kvs->DirectXObject;
+                            if (orig == 0) continue;
+
+                            handle->IncRef();
+                            seenKernel.Add(shPtr);
+                            _slots.Add(new ShaderSlot
+                            {
+                                GamePath      = fn,
+                                EntryPoint    = match.Value.EntryPoint,
+                                IsVs          = true,
+                                Handle        = handle,
+                                KernelVs      = kvs,
+                                OriginalDxObj = orig,
+                                CurrentDxObj  = orig,
+                            });
+                            DService.Instance().Log.Information($"[MtsdfVectorFont] Attached live VS {match.Value.FileName}: file='{fn}' hash=0x{hashKey:X8} kvs=0x{shPtr:X} dxVs=0x{orig:X}");
+                        }
+                        else
+                        {
+                            var kps = (PixelShader*)handle->Shader;
+                            nint orig = (nint)kps->DirectXObject;
+                            if (orig == 0) continue;
+
+                            handle->IncRef();
+                            seenKernel.Add(shPtr);
+                            _slots.Add(new ShaderSlot
+                            {
+                                GamePath      = fn,
+                                EntryPoint    = match.Value.EntryPoint,
+                                IsVs          = false,
+                                Handle        = handle,
+                                KernelPs      = kps,
+                                OriginalDxObj = orig,
+                                CurrentDxObj  = orig,
+                            });
+                            DService.Instance().Log.Information($"[MtsdfVectorFont] Attached live PS {match.Value.FileName}: file='{fn}' hash=0x{hashKey:X8} kps=0x{shPtr:X} dxPs=0x{orig:X}");
+                        }
                     }
                 }
             }
 
-            // Secondary read-only fallback via FindResourceHandle (NEVER GetResourceSync!) trying BOTH PascalCase and lowercase hashes
-            if (_slots.Count < 5)
+            // Secondary read-only fallback via FindResourceHandle (NEVER GetResourceSync!)
+            if (_slots.Count < Targets.Length)
             {
                 foreach (var t in Targets)
                 {
@@ -155,38 +186,67 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                         var handle = (ShaderCodeResourceHandle*)rm->ResourceGraph->FindResourceHandle(&cat, &type, &hash);
                         if (handle == null || handle->Shader == null) continue;
 
-                        var kps = (PixelShader*)handle->Shader;
-                        if (seenKernelPs.Contains((nint)kps)) break;
-                        nint orig = (nint)kps->DirectXObject;
-                        if (orig == 0) continue;
+                        nint shPtr = (nint)handle->Shader;
+                        if (seenKernel.Contains(shPtr)) break;
 
-                        handle->IncRef();
-                        seenKernelPs.Add((nint)kps);
-                        _slots.Add(new ShaderSlot
+                        if (t.IsVs)
                         {
-                            GamePath     = candidatePath,
-                            EntryPoint   = t.EntryPoint,
-                            Handle       = handle,
-                            KernelPs     = kps,
-                            OriginalDxPs = orig,
-                            CurrentDxPs  = orig,
-                        });
-                        DService.Instance().Log.Information($"[MtsdfVectorFont] Attached via FindResourceHandle({candidatePath}): hash=0x{hash:X8} kps=0x{(nint)kps:X} dxPs=0x{orig:X}");
-                        break;
+                            var kvs = (VertexShader*)handle->Shader;
+                            nint orig = (nint)kvs->DirectXObject;
+                            if (orig == 0) continue;
+
+                            handle->IncRef();
+                            seenKernel.Add(shPtr);
+                            _slots.Add(new ShaderSlot
+                            {
+                                GamePath      = candidatePath,
+                                EntryPoint    = t.EntryPoint,
+                                IsVs          = true,
+                                Handle        = handle,
+                                KernelVs      = kvs,
+                                OriginalDxObj = orig,
+                                CurrentDxObj  = orig,
+                            });
+                            DService.Instance().Log.Information($"[MtsdfVectorFont] Attached VS via FindResourceHandle({candidatePath}): hash=0x{hash:X8} kvs=0x{shPtr:X} dxVs=0x{orig:X}");
+                            break;
+                        }
+                        else
+                        {
+                            var kps = (PixelShader*)handle->Shader;
+                            nint orig = (nint)kps->DirectXObject;
+                            if (orig == 0) continue;
+
+                            handle->IncRef();
+                            seenKernel.Add(shPtr);
+                            _slots.Add(new ShaderSlot
+                            {
+                                GamePath      = candidatePath,
+                                EntryPoint    = t.EntryPoint,
+                                IsVs          = false,
+                                Handle        = handle,
+                                KernelPs      = kps,
+                                OriginalDxObj = orig,
+                                CurrentDxObj  = orig,
+                            });
+                            DService.Instance().Log.Information($"[MtsdfVectorFont] Attached PS via FindResourceHandle({candidatePath}): hash=0x{hash:X8} kps=0x{shPtr:X} dxPs=0x{orig:X}");
+                            break;
+                        }
                     }
                 }
             }
 
             if (_slots.Count > 0) _attached = true;
 
-            if (_slots.Count < 5)
+            int psCnt = _slots.Count(s => !s.IsVs);
+            int vsCnt = _slots.Count(s => s.IsVs);
+            if (_slots.Count < Targets.Length)
             {
-                DLog.Warning($"[MtsdfVectorFont] Only attached {_slots.Count}/5 font pixel shaders! Loaded font* shcd in ResourceGraph ({allFontShcdNames.Count}): {string.Join(" | ", allFontShcdNames)}");
+                DLog.Warning($"[MtsdfVectorFont] Only attached {psCnt}/5 PS + {vsCnt}/5 VS font shaders! Loaded font* shcd ({allFontShcdNames.Count}): {string.Join(" | ", allFontShcdNames)}");
             }
 
-            LastStatus = _slots.Count >= 5
-                ? $"已挂接 {_slots.Count} 个活体原生字体着色器（零 Hook 原子替换就绪）"
-                : $"仅找到 {_slots.Count}/5 字体着色器（详见 dalamud.log 诊断输出）";
+            LastStatus = _slots.Count >= Targets.Length
+                ? $"已挂接 {psCnt} PS + {vsCnt} VS 活体字体着色器（零 Hook 原子替换就绪）"
+                : $"仅找到 {psCnt}/5 PS + {vsCnt}/5 VS 字体着色器（详见 dalamud.log）";
             return _slots.Count > 0;
         }
         catch (Exception ex)
@@ -220,42 +280,69 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
             }
             var d3dDev = (ID3D11Device*)devWrapper->D3D11Forwarder;
 
-            string hlsl = GenerateHlslSource(cfg);
-            byte[] hlslBytes = Encoding.UTF8.GetBytes(hlsl);
+            byte[] psHlslBytes = Encoding.UTF8.GetBytes(GenerateHlslSource(cfg));
+            byte[] vsHlslBytes = Encoding.UTF8.GetBytes(GenerateVsHlslSource());
 
-            // Cache compiled DXBC per entry point (FontPS & FontEmbossPS share PS_FontMain)
             var compiledCache = new Dictionary<string, byte[]>();
-            var newShaders = new List<(ShaderSlot Slot, nint DxPs)>(_slots.Count);
+            var newShaders = new List<(ShaderSlot Slot, nint DxObj)>(_slots.Count);
 
             foreach (var slot in _slots)
             {
-                if (!compiledCache.TryGetValue(slot.EntryPoint, out var dxbc))
+                if (slot.IsVs)
                 {
-                    dxbc = CompileHlslToDxbc(hlslBytes, slot.EntryPoint);
-                    compiledCache[slot.EntryPoint] = dxbc;
+                    if (!cfg.SubpixelFontVertexPositioning)
+                    {
+                        newShaders.Add((slot, slot.OriginalDxObj));
+                        continue;
+                    }
+                    if (!compiledCache.TryGetValue(slot.EntryPoint, out var dxbc))
+                    {
+                        dxbc = CompileHlslToDxbc(vsHlslBytes, slot.EntryPoint, "vs_5_0");
+                        compiledCache[slot.EntryPoint] = dxbc;
+                    }
+                    ID3D11VertexShader* vsPtr = null;
+                    fixed (byte* pCode = dxbc)
+                    {
+                        var hr = d3dDev->CreateVertexShader(pCode, (nuint)dxbc.Length, null, &vsPtr);
+                        if (hr.FAILED || vsPtr == null)
+                            throw new InvalidOperationException($"CreateVertexShader({slot.EntryPoint}) failed hr=0x{hr.Value:X8}");
+                    }
+                    newShaders.Add((slot, (nint)vsPtr));
                 }
-
-                ID3D11PixelShader* psPtr = null;
-                fixed (byte* pCode = dxbc)
+                else
                 {
-                    var hr = d3dDev->CreatePixelShader(pCode, (nuint)dxbc.Length, null, &psPtr);
-                    if (hr.FAILED || psPtr == null)
-                        throw new InvalidOperationException($"CreatePixelShader({slot.EntryPoint}) failed hr=0x{hr.Value:X8}");
+                    if (!compiledCache.TryGetValue(slot.EntryPoint, out var dxbc))
+                    {
+                        dxbc = CompileHlslToDxbc(psHlslBytes, slot.EntryPoint, "ps_5_0");
+                        compiledCache[slot.EntryPoint] = dxbc;
+                    }
+                    ID3D11PixelShader* psPtr = null;
+                    fixed (byte* pCode = dxbc)
+                    {
+                        var hr = d3dDev->CreatePixelShader(pCode, (nuint)dxbc.Length, null, &psPtr);
+                        if (hr.FAILED || psPtr == null)
+                            throw new InvalidOperationException($"CreatePixelShader({slot.EntryPoint}) failed hr=0x{hr.Value:X8}");
+                    }
+                    newShaders.Add((slot, (nint)psPtr));
                 }
-                newShaders.Add((slot, (nint)psPtr));
             }
 
-            // Atomically swap all 5 pointers!
+            // Atomically swap all PS + VS pointers!
             foreach (var (slot, newPtr) in newShaders)
             {
-                nint prev = Interlocked.Exchange(ref *(nint*)&slot.KernelPs->DirectXObject, newPtr);
-                slot.CurrentDxPs = newPtr;
-                if (prev != 0 && prev != slot.OriginalDxPs)
+                nint prev = slot.IsVs
+                    ? Interlocked.Exchange(ref *(nint*)&slot.KernelVs->DirectXObject, newPtr)
+                    : Interlocked.Exchange(ref *(nint*)&slot.KernelPs->DirectXObject, newPtr);
+                slot.CurrentDxObj = newPtr;
+                if (prev != 0 && prev != slot.OriginalDxObj)
                     _deferredRelease.Enqueue((prev, 12));
             }
 
+            int psCnt = _slots.Count(s => !s.IsVs);
+            int vsCnt = _slots.Count(s => s.IsVs);
+            string vsTag = cfg.SubpixelFontVertexPositioning ? $"亚像素VS({vsCnt}/5)" : "原版VS";
             IsActive = true;
-            LastStatus = $"实时 MTSDF 生效中 ({_slots.Count}/5) · 字重={cfg.EdgeThreshold:F3} 描边={cfg.OutlinePx:F2}px Gamma={cfg.Gamma:F2}";
+            LastStatus = $"实时 MTSDF 生效中 (PS {psCnt}/5 · {vsTag}) · 字重={cfg.EdgeThreshold:F3} 描边={cfg.OutlinePx:F2}px Gamma={cfg.Gamma:F2}";
             return true;
         }
         catch (Exception ex)
@@ -270,16 +357,20 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
     {
         foreach (var slot in _slots)
         {
-            if (slot.KernelPs == null || slot.OriginalDxPs == 0) continue;
-            nint prev = Interlocked.Exchange(ref *(nint*)&slot.KernelPs->DirectXObject, slot.OriginalDxPs);
-            slot.CurrentDxPs = slot.OriginalDxPs;
-            if (prev != 0 && prev != slot.OriginalDxPs)
+            if (slot.OriginalDxObj == 0) continue;
+            if (slot.IsVs && slot.KernelVs == null) continue;
+            if (!slot.IsVs && slot.KernelPs == null) continue;
+            nint prev = slot.IsVs
+                ? Interlocked.Exchange(ref *(nint*)&slot.KernelVs->DirectXObject, slot.OriginalDxObj)
+                : Interlocked.Exchange(ref *(nint*)&slot.KernelPs->DirectXObject, slot.OriginalDxObj);
+            slot.CurrentDxObj = slot.OriginalDxObj;
+            if (prev != 0 && prev != slot.OriginalDxObj)
                 _deferredRelease.Enqueue((prev, 12));
         }
         IsActive = false;
     }
 
-    /// <summary>Call once per framework tick to safely release superseded ID3D11PixelShader objects after GPU finishes using them.</summary>
+    /// <summary>Call once per framework tick to safely release superseded ID3D11*Shader COM objects after GPU finishes using them.</summary>
     public void TickDeferredReleases()
     {
         int count = _deferredRelease.Count;
@@ -292,25 +383,27 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
             }
             else if (item.Ptr != 0)
             {
-                try { ((ID3D11PixelShader*)item.Ptr)->Release(); } catch { }
+                try { ((ID3D11DeviceChild*)item.Ptr)->Release(); } catch { }
             }
         }
     }
 
-    /// <summary>Export all 5 compiled DX11 .shcd files directly using vanilla sqpack ShCd containers + d3dcompiler_47 (zero fxc.exe!).</summary>
+    /// <summary>Export compiled DX11 .shcd files directly using vanilla sqpack ShCd containers + d3dcompiler_47 (zero fxc.exe!).</summary>
     public static void ExportShcdFiles(MtsdfConfig cfg, string outShaderDir)
     {
         Directory.CreateDirectory(outShaderDir);
-        string hlsl = GenerateHlslSource(cfg);
-        byte[] hlslBytes = Encoding.UTF8.GetBytes(hlsl);
+        byte[] psHlslBytes = Encoding.UTF8.GetBytes(GenerateHlslSource(cfg));
+        byte[] vsHlslBytes = Encoding.UTF8.GetBytes(GenerateVsHlslSource());
         var compiled = new Dictionary<string, byte[]>();
 
         var dataMgr = DService.Instance().Data;
-        foreach (var (pascalPath, lowerPath, entry, fileName) in Targets)
+        foreach (var (pascalPath, lowerPath, entry, fileName, isVs) in Targets)
         {
+            if (isVs && !cfg.SubpixelFontVertexPositioning) continue;
+
             if (!compiled.TryGetValue(entry, out var dxbc))
             {
-                dxbc = CompileHlslToDxbc(hlslBytes, entry);
+                dxbc = CompileHlslToDxbc(isVs ? vsHlslBytes : psHlslBytes, entry, isVs ? "vs_5_0" : "ps_5_0");
                 compiled[entry] = dxbc;
             }
 
@@ -318,7 +411,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                 ?? throw new FileNotFoundException($"无法从游戏 sqpack 读取原版着色器模板: {lowerPath}");
             byte[] tmpl = tmplFile.Data;
             int dxbcOff = FindBytes(tmpl, "DXBC"u8);
-            if (dxbcOff != 0x4C)
+            if (dxbcOff != 0x4C && dxbcOff != 0x54)
                 throw new InvalidDataException($"{fileName} 模板 DXBC 偏移异常: 0x{dxbcOff:X}");
 
             int oldDxbcSz = BitConverter.ToInt32(tmpl, dxbcOff + 24);
@@ -327,9 +420,10 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
 
             int newStringsOff = dxbcOff + dxbc.Length;
             int newTotalLen   = newStringsOff + tail.Length;
+            int newBlobLen    = (dxbcOff - 0x4C) + dxbc.Length; // VS containers carry an 8-byte attr header at 0x4C..0x53 before DXBC!
             BitConverter.TryWriteBytes(header.AsSpan(0x0C), (uint)newTotalLen);
             BitConverter.TryWriteBytes(header.AsSpan(0x14), (uint)newStringsOff);
-            BitConverter.TryWriteBytes(header.AsSpan(0x1C), (uint)dxbc.Length);
+            BitConverter.TryWriteBytes(header.AsSpan(0x1C), (uint)newBlobLen);
 
             byte[] packed = new byte[newTotalLen];
             Buffer.BlockCopy(header, 0, packed, 0, header.Length);
@@ -347,7 +441,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
         return -1;
     }
 
-    private static byte[] CompileHlslToDxbc(byte[] hlslBytes, string entryPoint)
+    private static byte[] CompileHlslToDxbc(byte[] hlslBytes, string entryPoint, string targetProfile)
     {
         ID3DBlob* codeBlob = null;
         ID3DBlob* errBlob  = null;
@@ -357,13 +451,13 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
             {
                 // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15) = 0x8000
                 int hr = D3DCompile(pSrc, (nuint)hlslBytes.Length, "ffxiv_mtsdf_font.hlsl",
-                    null, null, entryPoint, "ps_5_0", 0x8000, 0, &codeBlob, &errBlob);
+                    null, null, entryPoint, targetProfile, 0x8000, 0, &codeBlob, &errBlob);
                 if (hr < 0 || codeBlob == null)
                 {
                     string msg = errBlob != null
                         ? Marshal.PtrToStringAnsi((nint)errBlob->GetBufferPointer(), (int)errBlob->GetBufferSize())
                         : $"hr=0x{hr:X8}";
-                    throw new InvalidOperationException($"D3DCompile({entryPoint}) failed: {msg}");
+                    throw new InvalidOperationException($"D3DCompile({entryPoint}, {targetProfile}) failed: {msg}");
                 }
 
                 int sz = (int)codeBlob->GetBufferSize();
@@ -378,6 +472,81 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
             if (errBlob  != null) errBlob->Release();
         }
     }
+
+    /// <summary>
+    /// Exact replacement for FFXIV's 5 Font*VS vertex shaders without vanilla's `round_ni r0.xy, v0.xyxx` (floor).
+    /// Vanilla's integer-pixel floor snaps every quad corner independently, causing ±1px height/width jitter
+    /// and vertical baseline jumps whenever glyph cell height `h` (e.g. 61 vs 62, 63 vs 64) crosses an integer boundary.
+    /// Exact float subpixel positioning gives 100% uniform glyph size & baseline alignment for MTSDF rendering at all scales.
+    /// </summary>
+    public static string GenerateVsHlslSource() => """
+        cbuffer g_ProjectionMatrix : register(b0) {
+            row_major float4x4 g_ProjectionMatrix;
+        };
+        cbuffer g_TextureParam : register(b2) {
+            float2 g_TextureParam;
+        };
+
+        float4 makeChanMask(int ch) {
+            float c = (float)ch;
+            float4 m = (c >= 1.0) ? float4(0.0, 1.0, 0.0, 0.0) : float4(1.0, 0.0, 0.0, 0.0);
+            m = (c >= 2.0) ? float4(0.0, 0.0, 1.0, 0.0) : m;
+            m = (c >= 3.0) ? float4(0.0, 0.0, 0.0, 1.0) : m;
+            return m;
+        }
+
+        struct VS_MAIN_IN {
+            float4 pos   : POSITION0;
+            float4 color : COLOR0;
+            int2   uv    : TEXCOORD0;
+            int2   ch    : TEXCOORD1;
+        };
+        struct VS_MAIN_OUT {
+            float4 svPos    : SV_POSITION;
+            float4 color    : COLOR0;
+            float4 chanMask : COLOR1;
+            float2 uv       : TEXCOORD0;
+        };
+
+        VS_MAIN_OUT VS_FontMain(VS_MAIN_IN i) {
+            VS_MAIN_OUT o;
+            o.svPos    = mul(g_ProjectionMatrix, i.pos);
+            o.color    = i.color;
+            o.chanMask = makeChanMask(i.ch.x);
+            o.uv       = (float2)i.uv / g_TextureParam;
+            return o;
+        }
+
+        struct VS_EDGE_IN {
+            float4 pos   : POSITION0;
+            float4 color : COLOR0;
+            int2   uv    : TEXCOORD0;
+            int2   ch    : TEXCOORD1;
+            int4   uvBox : TEXCOORD2;
+        };
+        struct VS_EDGE_OUT {
+            float4 svPos    : SV_POSITION;
+            float4 color    : COLOR0;
+            float4 chanMask : COLOR1;
+            float2 uv       : TEXCOORD0;
+            float2 uvMin    : TEXCOORD1;
+            float2 uvMax    : TEXCOORD2;
+            float4 edgeOff  : TEXCOORD3;
+        };
+
+        VS_EDGE_OUT VS_FontEdge(VS_EDGE_IN i) {
+            VS_EDGE_OUT o;
+            o.svPos    = mul(g_ProjectionMatrix, i.pos);
+            o.color    = i.color;
+            o.chanMask = makeChanMask(i.ch.x);
+            o.uv       = (float2)i.uv / g_TextureParam;
+            o.uvMin    = (float2)i.uvBox.xy / g_TextureParam;
+            o.uvMax    = (float2)i.uvBox.zw / g_TextureParam;
+            float invSz = 1.0 / (float)i.ch.y;
+            o.edgeOff  = invSz * float4(0.5, 1.0, 0.9, -0.9);
+            return o;
+        }
+        """;
 
     public static string GenerateHlslSource(MtsdfConfig cfg)
     {
@@ -556,7 +725,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
         while (_deferredRelease.TryDequeue(out var item))
         {
             if (item.Ptr != 0)
-                try { ((ID3D11PixelShader*)item.Ptr)->Release(); } catch { }
+                try { ((ID3D11DeviceChild*)item.Ptr)->Release(); } catch { }
         }
         foreach (var slot in _slots)
         {

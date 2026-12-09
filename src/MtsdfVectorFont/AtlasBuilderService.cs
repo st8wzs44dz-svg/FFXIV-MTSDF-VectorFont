@@ -319,11 +319,16 @@ internal sealed class AtlasBuilderService
                 if (cfg.IncludeShcdInMod)
                 {
                     Progress = 0.92f;
-                    StatusText = "正在编译并导出 5 个 DX11 MTSDF .shcd 着色器...";
+                    StatusText = "正在编译并导出 DX11 MTSDF .shcd 着色器...";
                     string shDir = Path.Combine(modOutDir, "shader", "sm5", "shcd");
                     Dx11ShaderHotSwap.ExportShcdFiles(cfg, shDir);
                     foreach (var s in new[] { "fontps.shcd", "fontembossps.shcd", "fonthighlightps.shcd", "fontedgeps.shcd", "fontglareps.shcd" })
                         modFiles[$"shader/sm5/shcd/{s}"] = $@"shader\sm5\shcd\{s}";
+                    if (cfg.SubpixelFontVertexPositioning)
+                    {
+                        foreach (var s in new[] { "fontvs.shcd", "fontembossvs.shcd", "fonthighlightvs.shcd", "fontedgevs.shcd", "fontglarevs.shcd" })
+                            modFiles[$"shader/sm5/shcd/{s}"] = $@"shader\sm5\shcd\{s}";
+                    }
                 }
 
                 // Write Penumbra v4 meta.json
@@ -335,7 +340,7 @@ internal sealed class AtlasBuilderService
                     Name        = "FFXIV 4K MTSDF Vector Font (DR LocalModule)",
                     Author      = "MtsdfVectorFont DR Module + msdf-atlas-gen",
                     Description = $"Unified 48pt GPU MTSDF ({Path.GetFileNameWithoutExtension(cfg.CjkFontPath)} + {Path.GetFileNameWithoutExtension(cfg.LatinFontPath)}), yo=0, {pageCount}x 4K pages.",
-                    Version     = "2.2.1",
+                    Version     = "2.2.2",
                     ModTags     = new[] { "Ui", "Font", "MTSDF", "4K" },
                     DefaultData = new { Files = modFiles }
                 };

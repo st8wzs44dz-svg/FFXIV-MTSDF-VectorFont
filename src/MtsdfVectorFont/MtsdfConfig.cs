@@ -9,8 +9,9 @@ namespace DailyRoutines.ModulesLocal;
 public sealed class MtsdfConfig : ModuleConfig
 {
     // --- Live DX11 Shader Parameters (240Hz real-time hot-swap, zero restart!) ---
-    public bool  EnableLiveShader { get; set; } = true;
-    public float EdgeThreshold    { get; set; } = 0.482f; // 0.38..0.58 (lower = bolder)
+    public bool  EnableLiveShader              { get; set; } = true;
+    public bool  SubpixelFontVertexPositioning { get; set; } = true; // Remove vanilla Font*VS round_ni (floor) to eliminate ±1px size/baseline jitter at small font sizes!
+    public float EdgeThreshold                 { get; set; } = 0.482f; // 0.38..0.58 (lower = bolder)
     public float OutlinePx        { get; set; } = 1.35f;  // 0.00..2.20
     public float Gamma            { get; set; } = 0.88f;  // 0.65..1.25 (lower = brighter on dark OLED)
     public float SmallBoost       { get; set; } = 0.014f; // 0.00..0.04 (small-text stem clarity lift)

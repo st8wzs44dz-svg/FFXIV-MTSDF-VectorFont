@@ -190,3 +190,75 @@ float4 PS_FontGlare(
     float alpha = saturate(acc * 0.25);
     return float4(color.rgb, alpha * color.a);
 }
+
+// =============================================================================
+// 5. Subpixel Vertex Shaders (DX11 vs_5_0) — FontVS / FontEmbossVS / FontHighlightVS / FontEdgeVS / FontGlareVS
+// Removes vanilla's `round_ni r0.xy, v0.xyxx` (integer floor snapping on every quad corner),
+// eliminating ±1px height/width jitter & vertical baseline jumps at small font sizes!
+// =============================================================================
+cbuffer g_ProjectionMatrix : register(b0) {
+    row_major float4x4 g_ProjectionMatrix;
+};
+cbuffer g_TextureParam : register(b2) {
+    float2 g_TextureParam;
+};
+
+float4 makeChanMask(int ch) {
+    float c = (float)ch;
+    float4 m = (c >= 1.0) ? float4(0.0, 1.0, 0.0, 0.0) : float4(1.0, 0.0, 0.0, 0.0);
+    m = (c >= 2.0) ? float4(0.0, 0.0, 1.0, 0.0) : m;
+    m = (c >= 3.0) ? float4(0.0, 0.0, 0.0, 1.0) : m;
+    return m;
+}
+
+struct VS_MAIN_IN {
+    float4 pos   : POSITION0;
+    float4 color : COLOR0;
+    int2   uv    : TEXCOORD0;
+    int2   ch    : TEXCOORD1;
+};
+struct VS_MAIN_OUT {
+    float4 svPos    : SV_POSITION;
+    float4 color    : COLOR0;
+    float4 chanMask : COLOR1;
+    float2 uv       : TEXCOORD0;
+};
+
+VS_MAIN_OUT VS_FontMain(VS_MAIN_IN i) {
+    VS_MAIN_OUT o;
+    o.svPos    = mul(g_ProjectionMatrix, i.pos);
+    o.color    = i.color;
+    o.chanMask = makeChanMask(i.ch.x);
+    o.uv       = (float2)i.uv / g_TextureParam;
+    return o;
+}
+
+struct VS_EDGE_IN {
+    float4 pos   : POSITION0;
+    float4 color : COLOR0;
+    int2   uv    : TEXCOORD0;
+    int2   ch    : TEXCOORD1;
+    int4   uvBox : TEXCOORD2;
+};
+struct VS_EDGE_OUT {
+    float4 svPos    : SV_POSITION;
+    float4 color    : COLOR0;
+    float4 chanMask : COLOR1;
+    float2 uv       : TEXCOORD0;
+    float2 uvMin    : TEXCOORD1;
+    float2 uvMax    : TEXCOORD2;
+    float4 edgeOff  : TEXCOORD3;
+};
+
+VS_EDGE_OUT VS_FontEdge(VS_EDGE_IN i) {
+    VS_EDGE_OUT o;
+    o.svPos    = mul(g_ProjectionMatrix, i.pos);
+    o.color    = i.color;
+    o.chanMask = makeChanMask(i.ch.x);
+    o.uv       = (float2)i.uv / g_TextureParam;
+    o.uvMin    = (float2)i.uvBox.xy / g_TextureParam;
+    o.uvMax    = (float2)i.uvBox.zw / g_TextureParam;
+    float invSz = 1.0 / (float)i.ch.y;
+    o.edgeOff  = invSz * float4(0.5, 1.0, 0.9, -0.9);
+    return o;
+}

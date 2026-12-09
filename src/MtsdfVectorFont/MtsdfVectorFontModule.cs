@@ -68,7 +68,7 @@ public sealed class MtsdfVectorFont : ModuleBase
                 _shader.ApplyParameters(_cfg);
         });
 
-        DService.Instance().Log.Information($"[MtsdfVectorFont] v2.2.1 初始化完成 · exe='{_resolvedExePath ?? "NOT_FOUND"}' · {_penumbraSummary}");
+        DService.Instance().Log.Information($"[MtsdfVectorFont] v2.2.2 初始化完成 · exe='{_resolvedExePath ?? "NOT_FOUND"}' · {_penumbraSummary}");
     }
 
     private void RefreshEnvironmentState()
@@ -133,6 +133,12 @@ public sealed class MtsdfVectorFont : ModuleBase
                 if (_shader != null && _shader.TryAttach())
                     _shader.ApplyParameters(_cfg);
             });
+        }
+        bool subpixelVs = _cfg.SubpixelFontVertexPositioning;
+        if (ImGui.Checkbox("亚像素级字形顶点对齐（消除小字号高矮不一 / 基线上下跳动 · 实时生效）", ref subpixelVs))
+        {
+            _cfg.SubpixelFontVertexPositioning = subpixelVs;
+            MarkShaderDirty();
         }
         ImGui.TextColored(dim, $"  {_penumbraSummary}");
 
