@@ -29,7 +29,6 @@ internal static class PenumbraBridge
         }
     }
 
-    /// <summary>Resolve the active XIVLauncher/XIVLauncherCN pluginConfigs root dynamically (supports CN, Global, and custom roamingPath).</summary>
     public static string? GetPluginConfigsDir()
     {
         try
@@ -58,10 +57,7 @@ internal static class PenumbraBridge
             if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
                 return dir;
         }
-        catch (Exception ex)
-        {
-            DLog.Warning($"[MtsdfVectorFont] Penumbra.GetModDirectory IPC fallback: {ex.Message}");
-        }
+        catch { }
 
         // Fallback: read Penumbra config JSON directly
         try
@@ -82,91 +78,81 @@ internal static class PenumbraBridge
                 }
             }
         }
-        catch (Exception ex)
-        {
-            DLog.Warning($"[MtsdfVectorFont] Read penumbra.json failed: {ex.Message}");
-        }
-        return null;
-    }
-
-    public static (Guid Id, string Name)? GetCollectionByType(byte collectionType)
-    {
-        try
-        {
-            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
-            var col = getCol.InvokeFunc(collectionType);
-            if (col.HasValue && col.Value.Item1 != Guid.Empty) return col.Value;
-        }
         catch { }
         return null;
     }
 
     public static (Guid Id, string Name)? GetTargetCollection()
     {
-        return GetCollectionByType(COLLECTION_INTERFACE)
-            ?? GetCollectionByType(COLLECTION_CURRENT)
-            ?? GetCollectionByType(COLLECTION_DEFAULT);
+        try
+        {
+            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
+            var iface = getCol.InvokeFunc(COLLECTION_INTERFACE);
+            if (iface.HasValue && iface.Value.Item1 != Guid.Empty) return iface.Value;
+            var cur = getCol.InvokeFunc(COLLECTION_CURRENT);
+            if (cur.HasValue && cur.Value.Item1 != Guid.Empty) return cur.Value;
+            var def = getCol.InvokeFunc(COLLECTION_DEFAULT);
+            if (def.HasValue && def.Value.Item1 != Guid.Empty) return def.Value;
+        }
+        catch { }
+        return null;
     }
 
-    public static string GetPenumbraStatusSummary()
+    public static (Guid Id, string Name)? GetShaderCollection()
     {
-        if (!IsPenumbraAvailable()) return "Penumbra 未启用或未响应 IPC";
-        var iface = GetCollectionByType(COLLECTION_INTERFACE);
-        var def   = GetCollectionByType(COLLECTION_DEFAULT);
-        string iStr = iface.HasValue ? iface.Value.Name : "未设置";
-        string dStr = def.HasValue   ? def.Value.Name   : "空 (None)";
-        return $"Penumbra 已连接 · Interface=[{iStr}] · Default=[{dStr}]";
+        try
+        {
+            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
+            var def = getCol.InvokeFunc(COLLECTION_DEFAULT);
+            if (def.HasValue && def.Value.Item1 != Guid.Empty) return def.Value;
+            var cur = getCol.InvokeFunc(COLLECTION_CURRENT);
+            if (cur.HasValue && cur.Value.Item1 != Guid.Empty) return cur.Value;
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] GetShaderCollection failed: {ex.Message}");
+        }
+        return null;
     }
 
-    /// <summary>
-    /// Register / reload our generated mod in Penumbra and auto-enable it with highest priority
-    /// in BOTH Interface (fonts) AND Default (boot-time .shcd shaders, when Default is non-empty!).
-    /// </summary>
-    public static (bool Ok, string Message) RegisterAndEnableMod(string modFolderName, bool includeShcd = true, int desiredPriority = 50)
+    /// <summary>Register / reload our generated mod in Penumbra and auto-enable it with highest priority in Interface (+ Default when shader syncing).</summary>
+    public static (bool Ok, string Message) RegisterAndEnableMod(string modFolderName, int desiredPriority = 50, bool syncDefaultCollection = false)
     {
         try
         {
             var pi = DService.Instance().PI;
 
+            // 1. AddMod or ReloadMod
             var addMod    = pi.GetIpcSubscriber<string, int>("Penumbra.AddMod.V5");
             var reloadMod = pi.GetIpcSubscriber<string, string, int>("Penumbra.ReloadMod.V5");
             int ecAdd = addMod.InvokeFunc(modFolderName);
             int ecRel = reloadMod.InvokeFunc(modFolderName, string.Empty);
 
-            var ifaceCol = GetTargetCollection();
-            if (ifaceCol == null)
-            {
-                DLog.Warning($"[MtsdfVectorFont] Penumbra AddMod={ecAdd} Reload={ecRel}, no active Interface/Current/Default collection found.");
-                return (true, $"已注册 Mod ({modFolderName})，但未检测到活动合集，请在 Penumbra 中手动启用。");
-            }
+            // 2. Enable in Interface (fallback Current/Default) collection and boost priority
+            var target = GetTargetCollection();
+            if (target == null)
+                return (true, $"已注册 Mod ({modFolderName})，未检测到活动合集，请在 Penumbra 中手动启用。");
 
             var setMod  = pi.GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
             var setPrio = pi.GetIpcSubscriber<Guid, string, string, int, int>("Penumbra.TrySetModPriority.V5");
 
-            int ecEnable = setMod.InvokeFunc(ifaceCol.Value.Id, modFolderName, string.Empty, true);
-            int ecPrio   = setPrio.InvokeFunc(ifaceCol.Value.Id, modFolderName, string.Empty, desiredPriority);
-            var enabledCols = new List<string> { $"{ifaceCol.Value.Name}(Interface)" };
+            int ecEnable = setMod.InvokeFunc(target.Value.Id, modFolderName, string.Empty, true);
+            int ecPrio   = setPrio.InvokeFunc(target.Value.Id, modFolderName, string.Empty, desiredPriority);
 
-            // Also auto-enable in Default collection if non-empty & distinct, so boot-time .shcd shaders load even on Login Screen!
-            int ecDefEnable = -1, ecDefPrio = -1;
-            var defCol = GetCollectionByType(COLLECTION_DEFAULT);
-            if (includeShcd && defCol.HasValue && defCol.Value.Id != ifaceCol.Value.Id)
+            string colLabel = $"[{target.Value.Name}]";
+            if (syncDefaultCollection)
             {
-                ecDefEnable = setMod.InvokeFunc(defCol.Value.Id, modFolderName, string.Empty, true);
-                ecDefPrio   = setPrio.InvokeFunc(defCol.Value.Id, modFolderName, string.Empty, desiredPriority);
-                if (ecDefEnable is 0 or 1)
-                    enabledCols.Add($"{defCol.Value.Name}(Default)");
+                var shaderCol = GetShaderCollection();
+                if (shaderCol.HasValue && shaderCol.Value.Id != target.Value.Id)
+                {
+                    setMod.InvokeFunc(shaderCol.Value.Id, modFolderName, string.Empty, true);
+                    setPrio.InvokeFunc(shaderCol.Value.Id, modFolderName, string.Empty, desiredPriority);
+                    colLabel += $" + [{shaderCol.Value.Name}]";
+                }
             }
 
-            DService.Instance().Log.Information($"[MtsdfVectorFont] Penumbra IPC: add={ecAdd} reload={ecRel} iface({ifaceCol.Value.Name})=[en={ecEnable},prio={ecPrio}] def({defCol?.Name ?? "None"})=[en={ecDefEnable},prio={ecDefPrio}]");
-
-            if (ecEnable is not (0 or 1))
-                return (false, $"Penumbra 启用失败 (ec={ecEnable})，请在 Penumbra 手动刷新并启用 {modFolderName}。");
-
-            string extra = (!defCol.HasValue)
-                ? "（检测到 Penumbra Default 合集为空，进游戏后将由本模块实时 DX11 着色器自动接管渲染）"
-                : "";
-            return (true, $"已自动部署并启用至 Penumbra [{string.Join(" + ", enabledCols)}]（优先级 {desiredPriority}），重启游戏即生效！{extra}");
+            DLog.Debug($"[MtsdfVectorFont] Penumbra IPC: add={ecAdd} reload={ecRel} enable={ecEnable} prio={ecPrio} col={colLabel}");
+            return (true, $"已注册并启用至 Penumbra {colLabel}（优先级 {desiredPriority}）");
         }
         catch (Exception ex)
         {
@@ -175,8 +161,9 @@ internal static class PenumbraBridge
         }
     }
 
-    /// <summary>Scan Penumbra ModDirectory for other mods that modify common/font/chnaxis_*.fdt or axis_*.fdt.</summary>
-    public static List<FontConflictInfo> ScanFontConflicts(string selfModFolder)
+    /// <summary>Scan Penumbra ModDirectory for other mods that modify font FDT/TEX paths.</summary>
+    public static List<FontConflictInfo> ScanFontConflicts(
+        string selfModFolder, string? allowedCombatModFolder = null, bool includeCombatPatterns = true)
     {
         var result = new List<FontConflictInfo>();
         try
@@ -197,29 +184,69 @@ internal static class PenumbraBridge
             {
                 string dirName = prop.Name;
                 if (dirName.Equals(selfModFolder, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(allowedCombatModFolder) &&
+                    dirName.Equals(allowedCombatModFolder, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!prop.Value.TryGetProperty("Enabled", out var en) || !en.GetBoolean()) continue;
                 int prio = prop.Value.TryGetProperty("Priority", out var pr) ? pr.GetInt32() : 0;
 
                 string metaPath = Path.Combine(modRoot, dirName, "meta.json");
                 if (!File.Exists(metaPath)) continue;
-                string metaTxt = File.ReadAllText(metaPath);
-                if (metaTxt.Contains("chnaxis_", StringComparison.OrdinalIgnoreCase) ||
-                    metaTxt.Contains("font_chn_", StringComparison.OrdinalIgnoreCase))
+
+                string displayName = dirName;
+                bool hasConflict = false;
+                try
                 {
-                    string displayName = dirName;
-                    try
+                    using var md = JsonDocument.Parse(File.ReadAllText(metaPath));
+                    if (md.RootElement.TryGetProperty("Name", out var nm) && !string.IsNullOrWhiteSpace(nm.GetString()))
+                        displayName = nm.GetString()!;
+
+                    if (md.RootElement.TryGetProperty("DefaultData", out var dd) &&
+                        dd.TryGetProperty("Files", out var files) &&
+                        files.ValueKind == JsonValueKind.Object)
                     {
-                        using var md = JsonDocument.Parse(metaTxt);
-                        if (md.RootElement.TryGetProperty("Name", out var nm) && !string.IsNullOrWhiteSpace(nm.GetString()))
-                            displayName = nm.GetString()!;
+                        foreach (var f in files.EnumerateObject())
+                        {
+                            if (IsFontConflictPath(f.Name, includeCombatPatterns))
+                            {
+                                hasConflict = true;
+                                break;
+                            }
+                        }
                     }
-                    catch { }
-                    result.Add(new FontConflictInfo(dirName, displayName, prio));
+                    else
+                    {
+                        hasConflict = IsFontConflictPath(md.RootElement.GetRawText(), includeCombatPatterns);
+                    }
                 }
+                catch
+                {
+                    hasConflict = IsFontConflictPath(File.ReadAllText(metaPath), includeCombatPatterns);
+                }
+
+                if (hasConflict)
+                    result.Add(new FontConflictInfo(dirName, displayName, prio));
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] ScanFontConflicts failed: {ex.Message}");
+        }
         return result;
+    }
+
+    private static bool IsFontConflictPath(string s, bool includeCombatPatterns)
+    {
+        if (s.Contains("chnaxis_", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("font_chn_", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("font1.tex", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("miedingermid_", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (includeCombatPatterns && (
+            s.Contains("jupiter_45", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("jupiter_16", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("font2.tex", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return false;
     }
 
     public static bool DisableConflictingMods(IEnumerable<FontConflictInfo> conflicts)
@@ -233,8 +260,9 @@ internal static class PenumbraBridge
                 setMod.InvokeFunc(target.Value.Id, c.ModDir, string.Empty, false);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            DLog.Warning($"[MtsdfVectorFont] DisableConflictingMods failed: {ex.Message}");
             return false;
         }
     }

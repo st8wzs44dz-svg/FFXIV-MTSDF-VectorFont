@@ -4,14 +4,22 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows.Forms;
 using DailyRoutines.Module.Abstractions;
 using DailyRoutines.Module.Enums;
 using DailyRoutines.Module.Models;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.Addon.Lifecycle;
+using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.UI;
+using FFXIVClientStructs.FFXIV.Component.GUI;
+using FfxivMtsdfShared;
+using InteropGenerator.Runtime;
 using OmenTools;
 using OmenTools.Dalamud;
 
@@ -24,12 +32,12 @@ namespace DailyRoutines.ModulesLocal;
 ///   - Built-in graphical Windows font picker + 0.2s Auto Optical Baseline Calibration
 ///   - One-click unified 48pt MTSDF (yo=0) builder + Penumbra IPC auto-deployment & conflict resolver
 /// </summary>
-public sealed class MtsdfVectorFont : ModuleBase
+public sealed partial class MtsdfVectorFont : ModuleBase
 {
     public override ModuleInfo Info { get; } = new()
     {
-        Title       = "4K MTSDF 矢量字体引擎",
-        Description = "零 Hook DX11 GPU 矢量字体实时热调（240Hz 滑块调字重/描边/Gamma）+ 图形化一键生成统一 48pt MTSDF 字库并自动部署到 Penumbra。",
+        Title       = "高清矢量字体",
+        Description = "一键定制并生成高清矢量字库，支持实时调节字重、描边与清晰度，并提供快捷栏键位字体统一与独立战斗伤害数字。",
         Category    = ModuleCategory.Interface,
         Author      = ["Antigravity"]
     };
@@ -42,62 +50,496 @@ public sealed class MtsdfVectorFont : ModuleBase
     private List<SystemFontEntry> _fonts = new();
     private List<FontConflictInfo> _conflicts = new();
 
-    private string  _cjkSearch       = string.Empty;
-    private string  _latSearch       = string.Empty;
-    private string  _noticeMsg       = string.Empty;
-    private bool    _noticeIsErr     = false;
-    private bool    _shaderDirty     = false;
-    private string? _resolvedExePath = null;
-    private string  _penumbraSummary = string.Empty;
-    private readonly Stopwatch _debounceSw = new();
+    // CN client forces MiedingerMid -> ChnAXIS whenever a string contains any non-numeric character
+    // (including A-Z, a-z, M4, M5, a1..a5, =). Hooking the exact fallback character checker lets
+    // MiedingerMid render ALL glyphs present in MiedingerMid (0-9, A-Z, a-z, symbols, º0..º9)
+    // while preserving 100% clean ChnAXIS fallback for Chinese strings (e.g. 空格/回车)!
+    private const string SIG_CN_FONT_FALLBACK_CHECK = "44 8B 82 44 01 00 00 41 8D 40 D0 83 F8 09 76 1C 41 83 F8 2F 77 10 48 BA 00 00 00 00 22 FF 00 00";
+    private const string SIG_FONT_FIND_GLYPH        = "89 54 24 10 48 83 EC 38 41 F6 80 A2 01 00 00 04";
+    private const string SIG_FONTGROUP_SELECT_FONT  = "83 B9 58 01 00 00 00 4C 8B C1 F3 0F 10 91 2C 01 00 00";
+    private const string SIG_FONTMANAGER_REF        = "48 69 D8 78 02 00 00 48 8B 05 ?? ?? ?? ?? 4C 8B 40 10";
+    private const string SIG_CREATE_FLYTEXT         = "E8 ?? ?? ?? ?? 48 8B F8 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B 18";
+
+    private delegate void CheckFallbackCharDelegate(nint checker, nint glyphCtx);
+    private delegate nint FindGlyphDelegate(nint unused, uint utf8Cp, nint fontPtr);
+    private delegate nint SelectFontDelegate(nint fontGroup, byte allowCache);
+
+    private Hook<CheckFallbackCharDelegate>? _fallbackCheckHook;
+    private Hook<SelectFontDelegate>?        _selectFontHook;
+    private Hook<AddonFlyText.Delegates.CreateFlyText>? _createFlyTextHook;
+    private FindGlyphDelegate? _findGlyph;
+
+    // FlyText-only combat numbers isolation state (Jupiter = FontGroup[4], JupiterLarge = FontGroup[5])
+    [ThreadStatic] private static int _inFlyTextDepth;
+    private nint _fontManagerGlobalPtr;
+    private nint _fontGroupJupiter;
+    private nint _fontGroupJupiterLarge;
+    private nint _nativeJupiterFont;
+    private nint _combatJupiterFont;
+    private nint _nativeJupiterLargeFont;
+    private nint _combatJupiterLargeFont;
+    private bool _fontGroupsResolved;
+    private bool _flyTextLifecycleRegistered;
+    private bool _uiCatalogLoaded;
+
+    private string _cjkSearch    = string.Empty;
+    private string _latSearch    = string.Empty;
+    private string _combatSearch = string.Empty;
+    private string _noticeMsg    = string.Empty;
+    private bool   _noticeIsErr = false;
+    private bool   _shaderDirty = false;
+    private readonly Stopwatch _debounceSw    = new();
+    private readonly Stopwatch _attachRetrySw = Stopwatch.StartNew();
+    private int _attachRetryCount;
+    private CancellationTokenSource? _buildCts;
+
+    private const int NamePlateObjectCount = 50;
+
+    private static readonly string[] HotbarAddonNames =
+    [
+        "_ActionBar", "_ActionBar01", "_ActionBar02", "_ActionBar03", "_ActionBar04",
+        "_ActionBar05", "_ActionBar06", "_ActionBar07", "_ActionBar08", "_ActionBar09",
+        "_ActionBarEx"
+    ];
 
     protected override void Init()
     {
         _cfg     = LoadConfig<MtsdfConfig>() ?? new MtsdfConfig();
+        MigrateConfigIfNeeded();
+        if (!_cfg.SubpixelFontVertexPositioning || !_cfg.IncludeOtherVanillaFonts || !_cfg.IncludeShcdInMod)
+        {
+            _cfg.SubpixelFontVertexPositioning = true;
+            _cfg.IncludeOtherVanillaFonts      = true;
+            _cfg.IncludeShcdInMod              = true;
+            SaveConfig(_cfg);
+        }
+        InitializeBaselineSignaturesIfNeeded();
+
         _shader  = new Dx11ShaderHotSwap();
         _builder = new AtlasBuilderService();
-        _fonts   = SystemFontScanner.ScanInstalledFonts();
-        RefreshEnvironmentState();
+
+        InitHotbarMiedingerHook();
+        InitFlyTextIsolationHooks();
 
         DService.Instance().Framework.Update += OnFrameworkUpdate;
 
-        // Apply live DX11 MTSDF shaders immediately on framework thread!
+        // Apply live DX11 MTSDF shaders & refresh hotbar caches immediately on framework thread!
         DService.Instance().Framework.RunOnFrameworkThread(() =>
         {
-            if (_shader != null && _shader.TryAttach() && _cfg.EnableLiveShader)
-                _shader.ApplyParameters(_cfg);
+            if (_shader != null && _shader.TryAttach() && _cfg.EnableLiveShader && _shader.ApplyParameters(_cfg))
+                InvalidateNamePlateBakeCache();
+            TryResolveJupiterFontGroups();
+            if (_cfg.UnifyHotbarKeybindMiedingerMid)
+                RefreshHotbarKeybindCaches();
         });
 
-        DService.Instance().Log.Information($"[MtsdfVectorFont] v2.2.2 初始化完成 · exe='{_resolvedExePath ?? "NOT_FOUND"}' · {_penumbraSummary}");
+        DLog.Debug("[MtsdfVectorFont] 模块已初始化");
     }
 
-    private void RefreshEnvironmentState()
+    private void MigrateConfigIfNeeded()
     {
-        var (exe, _) = AtlasBuilderService.LocateMsdfAtlasGen(_cfg, ConfigDirectoryPath);
-        _resolvedExePath = exe;
-        _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
-        _penumbraSummary = PenumbraBridge.GetPenumbraStatusSummary();
+        if (_cfg.SchemaVersion >= 2) return;
+        // One-time seamless migration from v1 (pow Gamma + spr<3.8 SmallBoost + 51.2pt) -> v2 (bidirectional Schlick + texelsPerPx + optimal LatinSize)
+        _cfg.OledContrast  = Math.Clamp((1.0f - _cfg.Gamma) * 2.15f, 0.0f, 0.55f);
+        _cfg.SmallBoost    = _cfg.SmallBoost <= 0.05f ? Math.Clamp(_cfg.SmallBoost * 45.0f, 0.0f, 1.0f) : _cfg.SmallBoost;
+        if (Math.Abs(_cfg.EdgeThreshold - 0.482f) < 0.002f)
+            _cfg.EdgeThreshold = 0.492f;
+        if (Math.Abs(_cfg.OriginShiftX - 5.5) < 0.05)
+            _cfg.OriginShiftX = 6.0;
+        if (File.Exists(_cfg.LatinFontPath))
+            _cfg.LatinSize = OpenTypeTypography.OptimizeAdvanceSize(_cfg.LatinFontPath, _cfg.LatinSize, _cfg.CjkSize);
+        _cfg.SchemaVersion = 2;
+        SaveConfig(_cfg);
     }
 
     protected override void Uninit()
     {
+        try
+        {
+            _buildCts?.Cancel();
+            _buildCts?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] Cancel build task warning: {ex.Message}");
+        }
+        _buildCts = null;
+
         DService.Instance().Framework.Update -= OnFrameworkUpdate;
+        DisposeFlyTextIsolationHooks();
+        _fallbackCheckHook?.Disable();
+        _fallbackCheckHook?.Dispose();
+        _fallbackCheckHook = null;
+        _findGlyph = null;
+        RefreshHotbarKeybindCaches();
         _shader?.Dispose();
         _shader = null;
+        InvalidateNamePlateBakeCache();
         DLog.Debug("[MtsdfVectorFont] 模块已卸载，已恢复原版字体着色器");
+    }
+
+    private unsafe void InitFlyTextIsolationHooks()
+    {
+        try
+        {
+            var sig = DService.Instance().SigScanner;
+            if (sig.TryScanText(SIG_FONTMANAGER_REF, out nint fmRefAddr))
+            {
+                // 48 69 D8 78 02 00 00 [7] 48 8B 05 [disp32 @ +10..+13] (RIP next @ +14)
+                int disp = *(int*)(fmRefAddr + 10);
+                _fontManagerGlobalPtr = fmRefAddr + 14 + disp;
+            }
+
+            if (sig.TryScanText(SIG_FONTGROUP_SELECT_FONT, out nint selAddr))
+            {
+                _selectFontHook = DService.Instance().Hook.HookFromAddress<SelectFontDelegate>(selAddr, SelectFontDetour);
+                if (_cfg.IsolateCombatNumbersToFlyText)
+                    _selectFontHook.Enable();
+            }
+
+            if (sig.TryScanText(SIG_CREATE_FLYTEXT, out nint cfCallAddr))
+            {
+                int rel = *(int*)(cfCallAddr + 1);
+                nint cfAddr = cfCallAddr + 5 + rel;
+                _createFlyTextHook = DService.Instance().Hook.HookFromAddress<AddonFlyText.Delegates.CreateFlyText>(cfAddr, CreateFlyTextDetour);
+                if (_cfg.IsolateCombatNumbersToFlyText)
+                    _createFlyTextHook.Enable();
+            }
+
+            SetFlyTextLifecycleListeners(_cfg.IsolateCombatNumbersToFlyText);
+            DService.Instance().Log.Information($"[MtsdfVectorFont] FlyText hooks init: fmGlobal=0x{_fontManagerGlobalPtr:X} selectHook={_selectFontHook != null} createHook={_createFlyTextHook != null} isolate={_cfg.IsolateCombatNumbersToFlyText}");
+        }
+        catch (Exception ex)
+        {
+            DLog.Error($"[MtsdfVectorFont] InitFlyTextIsolationHooks failed: {ex}");
+        }
+    }
+
+    private void SetFlyTextLifecycleListeners(bool enable)
+    {
+        if (enable == _flyTextLifecycleRegistered) return;
+        try
+        {
+            var al = DService.Instance().AddonLifecycle;
+            if (enable)
+            {
+                al.RegisterListener(AddonEvent.PreSetup, "_FlyText", OnFlyTextEnter);
+                al.RegisterListener(AddonEvent.PostSetup, "_FlyText", OnFlyTextExit);
+                al.RegisterListener(AddonEvent.PreRefresh, "_FlyText", OnFlyTextEnter);
+                al.RegisterListener(AddonEvent.PostRefresh, "_FlyText", OnFlyTextExit);
+                al.RegisterListener(AddonEvent.PreDraw, "_FlyText", OnFlyTextEnter);
+                al.RegisterListener(AddonEvent.PostDraw, "_FlyText", OnFlyTextExit);
+                al.RegisterListener(AddonEvent.PreUpdate, "_FlyText", OnFlyTextEnter);
+                al.RegisterListener(AddonEvent.PostUpdate, "_FlyText", OnFlyTextExit);
+                al.RegisterListener(AddonEvent.PreRequestedUpdate, "_FlyText", OnFlyTextEnter);
+                al.RegisterListener(AddonEvent.PostRequestedUpdate, "_FlyText", OnFlyTextExit);
+            }
+            else
+            {
+                al.UnregisterListener(AddonEvent.PreSetup, "_FlyText", OnFlyTextEnter);
+                al.UnregisterListener(AddonEvent.PostSetup, "_FlyText", OnFlyTextExit);
+                al.UnregisterListener(AddonEvent.PreRefresh, "_FlyText", OnFlyTextEnter);
+                al.UnregisterListener(AddonEvent.PostRefresh, "_FlyText", OnFlyTextExit);
+                al.UnregisterListener(AddonEvent.PreDraw, "_FlyText", OnFlyTextEnter);
+                al.UnregisterListener(AddonEvent.PostDraw, "_FlyText", OnFlyTextExit);
+                al.UnregisterListener(AddonEvent.PreUpdate, "_FlyText", OnFlyTextEnter);
+                al.UnregisterListener(AddonEvent.PostUpdate, "_FlyText", OnFlyTextExit);
+                al.UnregisterListener(AddonEvent.PreRequestedUpdate, "_FlyText", OnFlyTextEnter);
+                al.UnregisterListener(AddonEvent.PostRequestedUpdate, "_FlyText", OnFlyTextExit);
+            }
+            _flyTextLifecycleRegistered = enable;
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] SetFlyTextLifecycleListeners({enable}) failed: {ex.Message}");
+        }
+    }
+
+    private void DisposeFlyTextIsolationHooks()
+    {
+        SetFlyTextLifecycleListeners(false);
+
+        _createFlyTextHook?.Disable();
+        _createFlyTextHook?.Dispose();
+        _createFlyTextHook = null;
+
+        _selectFontHook?.Disable();
+        _selectFontHook?.Dispose();
+        _selectFontHook = null;
+
+        _fontGroupsResolved = false;
+        _fontGroupJupiter = 0;
+        _fontGroupJupiterLarge = 0;
+        _nativeJupiterFont = 0;
+        _combatJupiterFont = 0;
+        _nativeJupiterLargeFont = 0;
+        _combatJupiterLargeFont = 0;
+    }
+
+    private static void OnFlyTextEnter(AddonEvent type, AddonArgs args) => _inFlyTextDepth++;
+    private static void OnFlyTextExit(AddonEvent type, AddonArgs args)
+    {
+        if (_inFlyTextDepth > 0) _inFlyTextDepth--;
+    }
+
+    private unsafe nint CreateFlyTextDetour(
+        AddonFlyText* thisPtr, int kind, int val1, int val2,
+        CStringPointer text2, uint color, uint icon, uint damageTypeIcon,
+        CStringPointer text1, float yOffset)
+    {
+        _inFlyTextDepth++;
+        try
+        {
+            return _createFlyTextHook!.Original(thisPtr, kind, val1, val2, text2, color, icon, damageTypeIcon, text1, yOffset);
+        }
+        finally
+        {
+            if (_inFlyTextDepth > 0) _inFlyTextDepth--;
+        }
+    }
+
+    private unsafe void TryResolveJupiterFontGroups()
+    {
+        if (_fontGroupsResolved || _fontManagerGlobalPtr == 0 || _findGlyph == null) return;
+        try
+        {
+            nint fm = *(nint*)_fontManagerGlobalPtr;
+            if (fm == 0) return;
+            nint fmHolder = *(nint*)(fm + 0x10);
+            if (fmHolder == 0) return;
+            nint groupsBase = *(nint*)fmHolder;
+            if (groupsBase == 0) return;
+
+            nint fg4 = groupsBase + 4 * 0x278; // FontType.Jupiter
+            nint fg5 = groupsBase + 5 * 0x278; // FontType.JupiterLarge
+
+            (nint nat4, nint cb4) = InspectFontGroup(fg4);
+            (nint nat5, nint cb5) = InspectFontGroup(fg5);
+
+            if (nat4 != 0 && nat5 != 0)
+            {
+                _fontGroupJupiter       = fg4;
+                _fontGroupJupiterLarge  = fg5;
+                _nativeJupiterFont      = nat4;
+                _combatJupiterFont      = cb4 != 0 ? cb4 : nat4;
+                _nativeJupiterLargeFont = nat5;
+                _combatJupiterLargeFont = cb5 != 0 ? cb5 : nat5;
+                _fontGroupsResolved     = true;
+                DService.Instance().Log.Information($"[MtsdfVectorFont] FlyText isolation resolved: J4(nat=0x{_nativeJupiterFont:X}, cb=0x{_combatJupiterFont:X}) J5(nat=0x{_nativeJupiterLargeFont:X}, cb=0x{_combatJupiterLargeFont:X})");
+            }
+            else
+            {
+                DLog.Warning($"[MtsdfVectorFont] FlyText isolation unresolved: nat4=0x{nat4:X} cb4=0x{cb4:X} nat5=0x{nat5:X} cb5=0x{cb5:X}");
+            }
+        }
+        catch (Exception ex)
+        {
+            DLog.Error($"[MtsdfVectorFont] TryResolveJupiterFontGroups failed: {ex}");
+        }
+    }
+
+    private unsafe (nint NativeFont, nint CombatFont) InspectFontGroup(nint fg)
+    {
+        nint firstNonNull = 0;
+        nint nativeFont = 0; // page == 0 (font1.tex)
+        nint combatFont = 0; // page == 1 (font2.tex)
+
+        // In FFXIV CN FontGroup (0x278 bytes):
+        //   Slots 0..7  (+0x00..+0x7F): ChnAXIS fallback fonts ([fg+0x268] & 0x08 == 0)
+        //   Slots 8..15 (+0x80..+0xFF): Primary fonts Jupiter/JupiterLarge ([fg+0x268] & 0x08 != 0)
+        for (int i = 0; i < 8; i++)
+        {
+            nint fontPtr = *(nint*)(fg + (i + 8) * 16);
+            if (fontPtr == 0) continue;
+            if (firstNonNull == 0) firstNonNull = fontPtr;
+            int page = -1;
+            nint g = _findGlyph!(0, (uint)'5', fontPtr);
+            if (g != 0 && *(uint*)g == (uint)'5')
+                page = *(byte*)(g + 7) >> 2;
+
+            if (page == 0 && nativeFont == 0) nativeFont = fontPtr;
+            else if (page == 1 && combatFont == 0) combatFont = fontPtr;
+        }
+
+        if (nativeFont == 0) nativeFont = firstNonNull;
+        return (nativeFont, combatFont);
+    }
+
+    private unsafe nint SelectFontDetour(nint fontGroup, byte allowCache)
+    {
+        // Fast register-only reject: >95% of calls (ChnAXIS, Axis, MiedingerMid, etc.) skip all memory reads!
+        if (_fontGroupsResolved &&
+            (fontGroup == _fontGroupJupiter || fontGroup == _fontGroupJupiterLarge) &&
+            _cfg.IsolateCombatNumbersToFlyText &&
+            (*(byte*)(fontGroup + 0x268) & 0x08) != 0)
+        {
+            nint chosen = fontGroup == _fontGroupJupiter
+                ? (_inFlyTextDepth > 0 ? _combatJupiterFont : _nativeJupiterFont)
+                : (_inFlyTextDepth > 0 ? _combatJupiterLargeFont : _nativeJupiterLargeFont);
+            if (chosen != 0)
+            {
+                *(nint*)(fontGroup + 0x250) = chosen;
+                *(float*)(fontGroup + 0x258) = -1f;
+                return chosen;
+            }
+        }
+        return _selectFontHook!.Original(fontGroup, allowCache);
+    }
+
+    private void InitHotbarMiedingerHook()
+    {
+        try
+        {
+            var sig = DService.Instance().SigScanner;
+            if (sig.TryScanText(SIG_FONT_FIND_GLYPH, out nint findAddr))
+                _findGlyph = Marshal.GetDelegateForFunctionPointer<FindGlyphDelegate>(findAddr);
+
+            if (sig.TryScanText(SIG_CN_FONT_FALLBACK_CHECK, out nint checkAddr))
+            {
+                _fallbackCheckHook = DService.Instance().Hook.HookFromAddress<CheckFallbackCharDelegate>(checkAddr, CheckFallbackCharDetour);
+                if (_cfg.UnifyHotbarKeybindMiedingerMid)
+                    _fallbackCheckHook.Enable();
+            }
+        }
+        catch (Exception ex)
+        {
+            DLog.Error($"[MtsdfVectorFont] InitHotbarMiedingerHook failed: {ex}");
+        }
+    }
+
+    private unsafe void CheckFallbackCharDetour(nint checker, nint glyphCtx)
+    {
+        if (_cfg.UnifyHotbarKeybindMiedingerMid && checker != 0 && glyphCtx != 0)
+        {
+            uint cp = *(uint*)(glyphCtx + 0x144);
+            // Allow ASCII printable (0-9, A-Z, a-z, -, =, symbols) & Latin-1 numpad prefix º (0xC2BA)
+            // whenever the active primary font (e.g. MiedingerMid) actually contains that glyph!
+            if ((cp >= 0x20 && cp <= 0x7E) || cp == 0xC2BA)
+            {
+                nint fontPtr = *(nint*)(checker + 0x40);
+                if (fontPtr != 0 && _findGlyph != null)
+                {
+                    nint g = _findGlyph(0, cp, fontPtr);
+                    if (g != 0 && *(uint*)g == cp)
+                        return; // Keep [checker+0x61] = 1 -> render with MiedingerMid MTSDF!
+                }
+            }
+        }
+        _fallbackCheckHook!.Original(checker, glyphCtx);
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
+        _inFlyTextDepth = 0; // Frame-boundary safety reset
         _shader?.TickDeferredReleases();
+
+        if (_cfg.EnableLiveShader && _shader != null && !_shader.IsFullyAttached &&
+            _attachRetryCount < 20 && _attachRetrySw.ElapsedMilliseconds >= 3000)
+        {
+            _attachRetrySw.Restart();
+            _attachRetryCount++;
+            if (_shader.TryAttach() && _shader.ApplyParameters(_cfg))
+                InvalidateNamePlateBakeCache();
+        }
 
         // Debounced ~35ms real-time DX11 shader recompile & atomic hot-swap while dragging sliders
         if (_shaderDirty && _debounceSw.ElapsedMilliseconds >= 35)
         {
             _shaderDirty = false;
             _debounceSw.Stop();
-            _shader?.ApplyParameters(_cfg);
+            if (_shader != null && _shader.ApplyParameters(_cfg))
+                InvalidateNamePlateBakeCache();
         }
+    }
+
+    private unsafe void RefreshHotbarKeybindCaches()
+    {
+        try
+        {
+            var mgr = RaptureAtkUnitManager.Instance();
+            if (mgr == null) return;
+
+            foreach (var name in HotbarAddonNames)
+            {
+                var unit = mgr->GetAddonByName(name);
+                if (unit == null || !unit->IsVisible || unit->UldManager.NodeList == null) continue;
+
+                for (int ni = 0; ni < unit->UldManager.NodeListCount; ni++)
+                {
+                    var node = unit->UldManager.NodeList[ni];
+                    if (node == null || (int)node->Type < 1000) continue;
+
+                    var comp = ((AtkComponentNode*)node)->Component;
+                    if (comp == null || comp->UldManager.NodeList == null) continue;
+
+                    for (int ci = 0; ci < comp->UldManager.NodeListCount; ci++)
+                    {
+                        var cn = comp->UldManager.NodeList[ci];
+                        if (cn == null || cn->Type != NodeType.Text) continue;
+
+                        var tn = (AtkTextNode*)cn;
+                        if (tn->NodeId != 2) continue;
+
+                        var span = tn->NodeText.AsSpan();
+                        if (span.IsEmpty) continue;
+
+                        byte[] copy = new byte[span.Length + 1];
+                        span.CopyTo(copy);
+                        copy[^1] = 0;
+                        tn->FreeFontCache();
+                        fixed (byte* ptr = copy)
+                            tn->SetText(ptr);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] RefreshHotbarKeybindCaches skipped: {ex.Message}");
+        }
+    }
+
+    private unsafe void InvalidateNamePlateBakeCache()
+    {
+        try
+        {
+            var mgr = RaptureAtkUnitManager.Instance();
+            if (mgr == null) return;
+
+            var addon = (AddonNamePlate*)mgr->GetAddonByName("NamePlate");
+            if (addon == null || addon->NamePlateObjectArray == null) return;
+
+            int invalidated = 0;
+            for (int i = 0; i < NamePlateObjectCount; i++)
+            {
+                var obj = &addon->NamePlateObjectArray[i];
+                if (obj->BakeData.IsBaked)
+                {
+                    obj->BakeData.IsBaked = false;
+                    obj->DrawOriginalText = true;
+                    invalidated++;
+                }
+            }
+
+            DService.Instance().Log.Information(
+                $"[MtsdfVectorFont] NamePlate bake cache invalidated: count={invalidated} disableFixedRes={addon->BakePlate.DisableFixedFontResolution}");
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] InvalidateNamePlateBakeCache failed: {ex.Message}");
+        }
+    }
+
+    private CancellationToken ResetBuildCts()
+    {
+        try
+        {
+            _buildCts?.Cancel();
+            _buildCts?.Dispose();
+        }
+        catch { }
+        _buildCts = new CancellationTokenSource();
+        return _buildCts.Token;
     }
 
     private void MarkShaderDirty()
@@ -105,356 +547,5 @@ public sealed class MtsdfVectorFont : ModuleBase
         _shaderDirty = true;
         _debounceSw.Restart();
         SaveConfig(_cfg);
-    }
-
-    protected override void ConfigUI()
-    {
-        if (_shader == null || _builder == null) return;
-
-        // --- 1. Live Status Header ---
-        var green  = new Vector4(0.35f, 0.92f, 0.55f, 1f);
-        var yellow = new Vector4(1.00f, 0.80f, 0.30f, 1f);
-        var red    = new Vector4(1.00f, 0.42f, 0.42f, 1f);
-        var dim    = new Vector4(0.68f, 0.72f, 0.78f, 1f);
-
-        ImGui.TextColored(_shader.IsActive ? green : yellow, $"● {_shader.LastStatus}");
-        ImGui.SameLine();
-        bool enableLive = _cfg.EnableLiveShader;
-        if (ImGui.Checkbox("启用实时 Shader 热调", ref enableLive))
-        {
-            _cfg.EnableLiveShader = enableLive;
-            MarkShaderDirty();
-        }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("重新挂接 Shader"))
-        {
-            DService.Instance().Framework.RunOnFrameworkThread(() =>
-            {
-                if (_shader != null && _shader.TryAttach())
-                    _shader.ApplyParameters(_cfg);
-            });
-        }
-        bool subpixelVs = _cfg.SubpixelFontVertexPositioning;
-        if (ImGui.Checkbox("亚像素级字形顶点对齐（消除小字号高矮不一 / 基线上下跳动 · 实时生效）", ref subpixelVs))
-        {
-            _cfg.SubpixelFontVertexPositioning = subpixelVs;
-            MarkShaderDirty();
-        }
-        ImGui.TextColored(dim, $"  {_penumbraSummary}");
-
-        // --- Conflict Warning Banner (if any other enabled mod touches chnaxis_*) ---
-        if (_conflicts.Count > 0)
-        {
-            ImGui.Separator();
-            ImGui.TextColored(red, $"检测到 {_conflicts.Count} 个可能冲突的字体 Mod：{string.Join("、", _conflicts.Select(c => $"{c.ModName}(P{c.Priority})"))}");
-            ImGui.SameLine();
-            if (ImGui.SmallButton("一键禁用冲突字体"))
-            {
-                if (PenumbraBridge.DisableConflictingMods(_conflicts))
-                {
-                    _conflicts.Clear();
-                    SetNotice("已自动禁用冲突字体 Mod，重启游戏后生效。", false);
-                }
-                else SetNotice("禁用失败，请检查 Penumbra 是否已启用。", true);
-            }
-        }
-
-        ImGui.Separator();
-
-        // --- 2. One-Click Visual Presets + 4 Real-Time 240Hz Sliders ---
-        ImGui.TextColored(new Vector4(0.55f, 0.82f, 1.0f, 1f), "一、实时观感调节（拖动即时生效 · 无需重启）");
-
-        if (ImGui.Button("4K OLED 锐利 (推荐)"))
-        {
-            _cfg.EdgeThreshold = 0.482f; _cfg.OutlinePx = 1.35f; _cfg.Gamma = 0.88f; _cfg.SmallBoost = 0.014f;
-            MarkShaderDirty();
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("2K / 1080p 柔和"))
-        {
-            _cfg.EdgeThreshold = 0.492f; _cfg.OutlinePx = 1.15f; _cfg.Gamma = 0.94f; _cfg.SmallBoost = 0.018f;
-            MarkShaderDirty();
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("高对比战斗"))
-        {
-            _cfg.EdgeThreshold = 0.462f; _cfg.OutlinePx = 1.60f; _cfg.Gamma = 0.82f; _cfg.SmallBoost = 0.016f;
-            MarkShaderDirty();
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("轻盈苹果风"))
-        {
-            _cfg.EdgeThreshold = 0.502f; _cfg.OutlinePx = 1.05f; _cfg.Gamma = 0.96f; _cfg.SmallBoost = 0.010f;
-            MarkShaderDirty();
-        }
-
-        ImGui.SetNextItemWidth(260);
-        // Display bold-factor intuitively (higher = bolder) while storing EDGE_THRESHOLD (lower = bolder)
-        float weightUi = 0.500f - _cfg.EdgeThreshold;
-        if (ImGui.SliderFloat("笔画粗细 (越大越粗)", ref weightUi, -0.060f, 0.080f, "%+.3f"))
-        {
-            _cfg.EdgeThreshold = Math.Clamp(0.500f - weightUi, 0.420f, 0.560f);
-            MarkShaderDirty();
-        }
-
-        ImGui.SetNextItemWidth(260);
-        float outPx = _cfg.OutlinePx;
-        if (ImGui.SliderFloat("描边厚度 (像素)", ref outPx, 0.00f, 2.20f, "%.2f px"))
-        {
-            _cfg.OutlinePx = outPx;
-            MarkShaderDirty();
-        }
-
-        ImGui.SetNextItemWidth(260);
-        float gamma = _cfg.Gamma;
-        if (ImGui.SliderFloat("暗底提亮 (QD-OLED Gamma)", ref gamma, 0.65f, 1.25f, "%.2f"))
-        {
-            _cfg.Gamma = gamma;
-            MarkShaderDirty();
-        }
-
-        ImGui.SetNextItemWidth(260);
-        float smallBoost = _cfg.SmallBoost;
-        if (ImGui.SliderFloat("小字清晰增强", ref smallBoost, 0.000f, 0.035f, "%.3f"))
-        {
-            _cfg.SmallBoost = smallBoost;
-            MarkShaderDirty();
-        }
-
-        ImGui.Separator();
-
-        // --- 3. Graphical Font Picker + 0.2s Auto Optical Baseline Alignment ---
-        ImGui.TextColored(new Vector4(0.55f, 0.82f, 1.0f, 1f), "二、字体选择与一键生成 4K MTSDF 字库");
-
-        // --- msdf-atlas-gen.exe locator & manual picker (handles LoadFromStream!) ---
-        if (!string.IsNullOrWhiteSpace(_resolvedExePath))
-        {
-            ImGui.TextColored(green, $"● 生成器已定位: {_resolvedExePath}");
-        }
-        else
-        {
-            ImGui.TextColored(red, "● 未自动检测到 msdf-atlas-gen.exe，请点击右侧按钮手动指定路径：");
-        }
-        string exeInput = _cfg.MsdfAtlasGenPath;
-        ImGui.SetNextItemWidth(380);
-        if (ImGui.InputText("msdf-atlas-gen 路径 (留空自动查找)", ref exeInput, 512))
-        {
-            _cfg.MsdfAtlasGenPath = exeInput;
-            SaveConfig(_cfg);
-            var (found, _) = AtlasBuilderService.LocateMsdfAtlasGen(_cfg, ConfigDirectoryPath);
-            _resolvedExePath = found;
-        }
-        ImGui.SameLine();
-        if (ImGui.SmallButton("浏览选择 exe..."))
-        {
-            PickMsdfExeAsync();
-        }
-
-        string cjkPath = _cfg.CjkFontPath;
-        if (DrawFontPicker("中文主字体", ref cjkPath, ref _cjkSearch)) { _cfg.CjkFontPath = cjkPath; SaveConfig(_cfg); }
-        string latPath = _cfg.LatinFontPath;
-        if (DrawFontPicker("西文/数字副字体", ref latPath, ref _latSearch)) { _cfg.LatinFontPath = latPath; SaveConfig(_cfg); }
-
-        if (ImGui.SmallButton("刷新环境与字体列表"))
-        {
-            _fonts = SystemFontScanner.ScanInstalledFonts();
-            RefreshEnvironmentState();
-            SetNotice($"已扫描到 {_fonts.Count} 个本机字体。", false);
-        }
-        ImGui.SameLine();
-
-        bool busy = _builder.IsBusy;
-        if (busy) ImGui.BeginDisabled();
-        if (ImGui.SmallButton("一键智能对齐中英基线 (0.2秒)"))
-        {
-            _ = Task.Run(async () =>
-            {
-                var (ok, msg) = await _builder.CalibrateOpticalAlignmentAsync(_cfg, ConfigDirectoryPath);
-                if (ok) SaveConfig(_cfg);
-                SetNotice(msg, !ok);
-            });
-        }
-        if (busy) ImGui.EndDisabled();
-
-        ImGui.TextColored(dim, $"当前排版参数：中文 {_cfg.CjkSize:F0}pt · 西文 {_cfg.LatinSize:F1}pt · 西文Y {_cfg.LatinYOffset:+0.0;-0.0}px · 括号Y {_cfg.BracketYOffset:+0.0;-0.0}px · 冒号Y {_cfg.ColonYOffset:+0.0;-0.0}px");
-
-        // Primary Build & Deploy Button
-        if (busy) ImGui.BeginDisabled();
-        if (ImGui.Button("  一键生成 4K MTSDF 字库并自动配置 Penumbra（约 50 秒）  "))
-        {
-            SaveConfig(_cfg);
-            _ = Task.Run(async () =>
-            {
-                var (ok, msg) = await _builder.BuildAndDeployAsync(_cfg, autoRegisterPenumbra: true, moduleConfigDir: ConfigDirectoryPath);
-                RefreshEnvironmentState();
-                SetNotice(msg, !ok);
-            });
-        }
-        if (busy) ImGui.EndDisabled();
-
-        if (_builder.IsBusy || _builder.Progress > 0f && _builder.Progress < 1f)
-        {
-            ImGui.ProgressBar(_builder.Progress, new Vector2(420, 18), $"{(int)(_builder.Progress * 100)}%");
-            ImGui.TextColored(yellow, _builder.StatusText);
-        }
-
-        if (!string.IsNullOrWhiteSpace(_noticeMsg))
-            ImGui.TextColored(_noticeIsErr ? red : green, _noticeMsg);
-
-        ImGui.Separator();
-
-        // --- 4. Collapsible Advanced / Geek Panel ---
-        if (ImGui.TreeNode("高级 / 极客精调与 Discord 分享"))
-        {
-            bool changed = false;
-
-            ImGui.TextColored(dim, "原版 FF14 特色符号 1:1 保留：");
-            bool pPua = _cfg.PreservePuaIcons;
-            if (ImGui.Checkbox("PUA 游戏图标 (豆芽/皇冠/手柄)", ref pPua)) { _cfg.PreservePuaIcons = pPua; changed = true; }
-            ImGui.SameLine();
-            bool pTitle = _cfg.PreserveTitleBrackets;
-            if (ImGui.Checkbox("双层菱形书名号 《 》 与 « »", ref pTitle)) { _cfg.PreserveTitleBrackets = pTitle; changed = true; }
-
-            bool pDec = _cfg.PreserveDecorativeSymbols;
-            if (ImGui.Checkbox("装饰符号 (■ ★ ☆ ※ ♪ ♥ ♦ ♠ ♣)", ref pDec)) { _cfg.PreserveDecorativeSymbols = pDec; changed = true; }
-            ImGui.SameLine();
-            bool pCir = _cfg.PreserveCircledAndRoman;
-            if (ImGui.Checkbox("圆圈数字与罗马数字 (①..⑳ ❶..❾ Ⅰ..Ⅹ)", ref pCir)) { _cfg.PreserveCircledAndRoman = pCir; changed = true; }
-
-            ImGui.Separator();
-            ImGui.TextColored(dim, "手动光学偏移微调（重新生成字库后生效）：");
-
-            float fLatSz = (float)_cfg.LatinSize;
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderFloat("西文字号 (相对中文 48pt)", ref fLatSz, 42.0f, 58.0f, "%.1f pt")) { _cfg.LatinSize = fLatSz; changed = true; }
-
-            float fLatY = (float)_cfg.LatinYOffset;
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderFloat("西文/数字 垂直偏移", ref fLatY, -5.0f, 5.0f, "%+.1f px")) { _cfg.LatinYOffset = fLatY; changed = true; }
-
-            float fBrkY = (float)_cfg.BracketYOffset;
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderFloat("半角括号 []() 垂直偏移", ref fBrkY, -5.0f, 5.0f, "%+.1f px")) { _cfg.BracketYOffset = fBrkY; changed = true; }
-
-            float fColY = (float)_cfg.ColonYOffset;
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderFloat("冒号 : 垂直偏移", ref fColY, -6.0f, 3.0f, "%+.1f px")) { _cfg.ColonYOffset = fColY; changed = true; }
-
-            int vPad = _cfg.VanillaLeftPad;
-            ImGui.SetNextItemWidth(220);
-            if (ImGui.SliderInt("原版符号 《 》 左对齐补偿", ref vPad, 0, 8)) { _cfg.VanillaLeftPad = vPad; changed = true; }
-
-            bool incShcd = _cfg.IncludeShcdInMod;
-            if (ImGui.Checkbox("生成 Mod 时同时导出 .shcd（零 Hook 静态兜底）", ref incShcd)) { _cfg.IncludeShcdInMod = incShcd; changed = true; }
-
-            if (changed) SaveConfig(_cfg);
-
-            ImGui.Separator();
-            if (ImGui.Button("复制预设分享串 (发 Discord)"))
-            {
-                ImGui.SetClipboardText(_cfg.ExportPresetString());
-                SetNotice("已复制 MTSDF1 预设分享串到剪贴板！", false);
-            }
-            ImGui.SameLine();
-            if (ImGui.Button("从剪贴板导入预设"))
-            {
-                string clip = ImGui.GetClipboardText();
-                if (_cfg.TryImportPresetString(clip, out string err))
-                {
-                    MarkShaderDirty();
-                    SetNotice("预设导入成功！实时 Shader 参数已立即生效。", false);
-                }
-                else SetNotice($"导入失败: {err}", true);
-            }
-            ImGui.SameLine();
-            if (ImGui.Button("仅导出当前 Shader 到 Mod"))
-            {
-                try
-                {
-                    string? root = PenumbraBridge.GetModDirectory();
-                    if (string.IsNullOrWhiteSpace(root))
-                        SetNotice("未找到 Penumbra Mod 目录。", true);
-                    else
-                    {
-                        string outSh = Path.Combine(root, _cfg.ModFolderName, "shader", "sm5", "shcd");
-                        Dx11ShaderHotSwap.ExportShcdFiles(_cfg, outSh);
-                        SetNotice($"已将当前滑块参数固化导出至 {outSh}！", false);
-                    }
-                }
-                catch (Exception ex) { SetNotice($"导出失败: {ex.Message}", true); }
-            }
-
-            ImGui.TreePop();
-        }
-    }
-
-    private bool DrawFontPicker(string label, ref string currentPath, ref string searchBuf)
-    {
-        bool changed = false;
-        string cur = currentPath;
-        string preview = string.IsNullOrWhiteSpace(cur)
-            ? "(未选择)"
-            : (_fonts.FirstOrDefault(f => f.FilePath.Equals(cur, StringComparison.OrdinalIgnoreCase))?.DisplayName
-               ?? Path.GetFileName(cur));
-
-        ImGui.SetNextItemWidth(380);
-        if (ImGui.BeginCombo(label, preview))
-        {
-            ImGui.SetNextItemWidth(350);
-            ImGui.InputText($"##search_{label}", ref searchBuf, 128);
-            ImGui.Separator();
-
-            string q = searchBuf.Trim();
-            foreach (var f in _fonts)
-            {
-                if (q.Length > 0 && !f.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                bool selected = f.FilePath.Equals(cur, StringComparison.OrdinalIgnoreCase);
-                if (ImGui.Selectable(f.DisplayName, selected))
-                {
-                    currentPath = f.FilePath;
-                    changed = true;
-                }
-                if (selected) ImGui.SetItemDefaultFocus();
-            }
-            ImGui.EndCombo();
-        }
-        return changed;
-    }
-
-    private void PickMsdfExeAsync()
-    {
-        var t = new Thread(() =>
-        {
-            try
-            {
-                using var dlg = new OpenFileDialog
-                {
-                    Title  = "选择 msdf-atlas-gen.exe",
-                    Filter = "msdf-atlas-gen.exe|msdf-atlas-gen.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*",
-                    CheckFileExists = true
-                };
-                if (dlg.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
-                {
-                    _cfg.MsdfAtlasGenPath = dlg.FileName;
-                    SaveConfig(_cfg);
-                    _resolvedExePath = dlg.FileName;
-                    SetNotice($"已手动指定生成器路径: {dlg.FileName}", false);
-                }
-            }
-            catch (Exception ex)
-            {
-                SetNotice($"打开文件选择框失败: {ex.Message}", true);
-            }
-        });
-        t.SetApartmentState(ApartmentState.STA);
-        t.IsBackground = true;
-        t.Start();
-    }
-
-    private void SetNotice(string msg, bool isErr)
-    {
-        _noticeMsg   = msg;
-        _noticeIsErr = isErr;
     }
 }
