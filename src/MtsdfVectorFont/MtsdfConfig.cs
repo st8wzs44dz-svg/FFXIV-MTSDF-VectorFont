@@ -56,10 +56,10 @@ public sealed class MtsdfConfig : ModuleConfig
     public string LastExportedShaderSignature { get; set; } = string.Empty;
 
     public string ComputeMainBuildSignature() => string.Create(CultureInfo.InvariantCulture,
-        $"{CjkFontPath}|{LatinFontPath}|{CjkSize:F2}|{LatinSize:F2}|{OriginShiftX:F2}|{VanillaLeftPad}|{LatinYOffset:F2}|{BracketYOffset:F2}|{ColonYOffset:F2}|{PreservePuaIcons}|{PreserveTitleBrackets}|{PreserveDecorativeSymbols}|{PreserveCircledAndRoman}|{ReplaceHotbarMiedingerMid}|{IncludeOtherVanillaFonts}|{PxRange:F2}");
+        $"{CjkFontPath}|{LatinFontPath}|{CjkSize:F2}|{LatinSize:F2}|{OriginShiftX:F2}|{VanillaLeftPad}|{LatinYOffset:F2}|{BracketYOffset:F2}|{ColonYOffset:F2}|{PreservePuaIcons}|{PreserveTitleBrackets}|{PreserveDecorativeSymbols}|{PreserveCircledAndRoman}|{ReplaceHotbarMiedingerMid}|{IncludeOtherVanillaFonts}|{PxRange:F2}|aaedt2");
 
     public string ComputeCombatBuildSignature() => string.Create(CultureInfo.InvariantCulture,
-        $"{BuildStandaloneCombatMod}|{CombatFontPath}|{CombatModFolderName}|{PxRange:F2}");
+        $"{BuildStandaloneCombatMod}|{CombatFontPath}|{CombatModFolderName}|{PxRange:F2}|aaedt2");
 
     public string ComputeShaderSignature() => string.Create(CultureInfo.InvariantCulture,
         $"{EdgeThreshold:F4}|{OutlinePx:F4}|{OledContrast:F4}|{SmallBoost:F4}|{PxRange:F2}|{SubpixelFontVertexPositioning}");

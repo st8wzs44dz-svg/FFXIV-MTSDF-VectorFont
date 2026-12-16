@@ -393,7 +393,7 @@ internal sealed class AtlasBuilderService
                     Name        = "FFXIV 4K MTSDF Vector Font (Full Engine: ChnAXIS + Hotbar + Native Vanilla AA-EDT)",
                     Author      = "MtsdfVectorFont DR Module + msdf-atlas-gen",
                     Description = $"Full-game 4K GPU MTSDF ({Path.GetFileNameWithoutExtension(cfg.CjkFontPath)} + {Path.GetFileNameWithoutExtension(cfg.LatinFontPath)}), Chn={chnPagesCnt} pages, Std={stdPagesCnt} pages.",
-                    Version     = "3.0.0",
+                    Version     = "3.0.1",
                     ModTags     = new[] { "Ui", "Font", "MTSDF", "4K" },
                     DefaultData = new { Files = modFiles }
                 };
@@ -995,13 +995,13 @@ internal sealed class AtlasBuilderService
         const double j46NumEm = 44.0;
         var ms46 = GenerateBatch(msdfExe, workDir, cfg.CombatFontPath, numCps46, j46NumEm, pxRange, 1, "cb_j46", ct: ct);
 
-        var van46Sdf = new (byte[]? Rgba, int OutW, int OutH)[gcnt46];
+        var van46Sdf = new (byte[]? Rgba, int OutW, int OutH, int PadTop)[gcnt46];
         Parallel.For(0, gcnt46, i =>
         {
             var og = g46[i];
             if (IsCombatNumericGlyph(og.Codepoint)) return;
-            var rgba = VanillaGlyphToSdfRgba(vanFontPages, og, supersample: 3, bakedTopY: 0, pxRange, out int ow, out int oh);
-            van46Sdf[i] = (rgba, ow, oh);
+            var rgba = VanillaGlyphToSdfRgba(vanFontPages, og, supersample: 3, bakedTopY: 0, pxRange, out int ow, out int oh, out int pt);
+            van46Sdf[i] = (rgba, ow, oh, pt);
         });
 
         byte[] newJ46 = (byte[])tmpl46.Clone();
@@ -1017,9 +1017,9 @@ internal sealed class AtlasBuilderService
                 int advPx = (int)Math.Round(rg.Advance * j46NumEm);
                 double shiftX = Math.Max(-5.5, rg.ExactLeftPx + pxRange * 0.5 + (cfg.OriginShiftX - 6.0));
                 int cw = Math.Clamp((int)Math.Ceiling(shiftX + rg.W), 1, 255);
-                double exactY = 50.0 + sdfPad + rg.ExactTopPx;
+                double exactY = 50.0 + rg.ExactTopPx;
                 int topShiftBase = Math.Min(0, (int)Math.Floor(exactY));
-                sbyte calcYo = (sbyte)Math.Clamp(topShiftBase - sdfPad, -128, 127);
+                sbyte calcYo = (sbyte)Math.Clamp(topShiftBase, -128, 127);
                 double shiftY = exactY - topShiftBase;
                 int ch = Math.Clamp((int)Math.Ceiling(shiftY + rg.H), 1, 255);
                 if (!combatPage.TryAlloc(cw + 4, ch + 4, out int px, out int py))
@@ -1039,7 +1039,7 @@ internal sealed class AtlasBuilderService
                 outTi = (ushort)(COMBAT_PAGE_INDEX * 4 + 0); outU = (ushort)(px + 2); outV = (ushort)(py + 2);
                 outW = (byte)ow; outH = (byte)oh;
                 outXo = (sbyte)Math.Clamp((og.W + og.XOff) - ow, -128, 127);
-                outYo = (sbyte)Math.Clamp(og.YOff - sdfPad, -128, 127);
+                outYo = (sbyte)Math.Clamp(og.YOff - van46Sdf[i].PadTop, -128, 127);
             }
             else
             {
@@ -1092,7 +1092,7 @@ internal sealed class AtlasBuilderService
             Name        = $"FFXIV Combat Damage Numbers ({Path.GetFileNameWithoutExtension(cfg.CombatFontPath)} 4K MTSDF · FlyText-Only Isolated)",
             Author      = "MtsdfVectorFont DR Module",
             Description = $"Standalone combat damage numbers in True GPU MTSDF on dedicated {cbTexName} (page {COMBAT_PAGE_INDEX}, CN tc=3 safe). Occupies ONLY jupiter_45 & jupiter_16 slots so MtsdfVectorFont DR module routes ONLY _FlyText to combat numbers while Achievements/Character/all other UIs stay 100% native vanilla Jupiter!",
-            Version     = "3.0.0",
+            Version     = "3.0.1",
             ModTags     = new[] { "Ui", "Font", "Combat", "MTSDF" },
             DefaultData = new { Files = combatFiles }
         };
@@ -1110,19 +1110,19 @@ internal sealed class AtlasBuilderService
         int atlasSize, int pxRange, int supersample, bool preservePua)
     {
         var origGlyphs = ParseFdtGlyphs(origFdt, out int ftOff, out _, out int gcnt, out _);
-        var sdfResults = new (byte[]? Rgba, int OutW, int OutH, bool IsPua)[gcnt];
+        var sdfResults = new (byte[]? Rgba, int OutW, int OutH, int PadTop, bool IsPua)[gcnt];
 
         Parallel.For(0, gcnt, i =>
         {
             var og = origGlyphs[i];
             if (preservePua && og.Codepoint >= 0xE000 && og.Codepoint <= 0xF8FF)
             {
-                sdfResults[i] = (null, og.W, og.H, true);
+                sdfResults[i] = (null, og.W, og.H, 0, true);
                 return;
             }
             int bakedY = Math.Max(0, (int)og.YOff);
-            var rgba = VanillaGlyphToSdfRgba(vanFontPages, og, supersample, bakedY, pxRange, out int ow, out int oh);
-            sdfResults[i] = (rgba, ow, oh, false);
+            var rgba = VanillaGlyphToSdfRgba(vanFontPages, og, supersample, bakedY, pxRange, out int ow, out int oh, out int pt);
+            sdfResults[i] = (rgba, ow, oh, pt, false);
         });
 
         byte[] newFdt = (byte[])origFdt.Clone();
@@ -1157,8 +1157,7 @@ internal sealed class AtlasBuilderService
                 outW = (byte)ow; outH = (byte)oh;
                 outXo = (sbyte)Math.Clamp((og.W + og.XOff) - ow, -128, 127);
                 int bakedY = Math.Max(0, (int)og.YOff);
-                int sdfPad = Math.Max(1, (int)Math.Round(pxRange * 0.5));
-                outYo = (sbyte)Math.Clamp(og.YOff - bakedY - sdfPad, -128, 127);
+                outYo = (sbyte)Math.Clamp(og.YOff - bakedY - res.PadTop, -128, 127);
             }
             else
             {
@@ -1172,36 +1171,74 @@ internal sealed class AtlasBuilderService
     }
 
     private static byte[]? VanillaGlyphToSdfRgba(
-        byte[][] pagePool, FdtGlyph og, int supersample, int bakedTopY, int pxRange, out int outW, out int outH)
+        byte[][] pagePool, FdtGlyph og, int supersample, int bakedTopY, int pxRange,
+        out int outW, out int outH, out int padTop)
     {
         int srcPage = og.TexIdx / 4, srcCh = og.TexIdx % 4;
         float[] srcA = new float[og.W * og.H];
         bool hasInk = false;
+        int inkMaxX = -1, inkMinY = og.H, inkMaxY = -1;
         for (int y = 0; y < og.H; y++)
         {
             for (int x = 0; x < og.W; x++)
             {
                 byte a = SampleVanillaTex(pagePool, srcPage, srcCh, og.U + x, og.V + y);
                 srcA[y * og.W + x] = a / 255.0f;
+                if (a >= 64)
+                {
+                    if (x > inkMaxX) inkMaxX = x;
+                    if (y < inkMinY) inkMinY = y;
+                    if (y > inkMaxY) inkMaxY = y;
+                }
                 if (a >= 96) hasInk = true;
             }
         }
+        if (!hasInk || og.W == 0 || og.H == 0)
+        {
+            outW = 0;
+            outH = 0;
+            padTop = 0;
+            return null;
+        }
+
         int sdfPad = Math.Max(1, (int)Math.Round(pxRange * 0.5));
-        outW = Math.Min(255, og.W + sdfPad * 2);
-        outH = Math.Min(255, og.H + sdfPad * 2 + bakedTopY);
-        if (!hasInk || og.W == 0 || og.H == 0) return null;
+        int existingRight = (og.W - 1) - inkMaxX;
+        int padRight = Math.Max(0, sdfPad - existingRight);
+        outW = Math.Min(255, og.W + padRight);
+
+        int existingTop = inkMinY + bakedTopY;
+        padTop = Math.Max(0, sdfPad - existingTop);
+        int existingBot = (og.H - 1) - inkMaxY;
+        int padBot = Math.Max(0, sdfPad - existingBot);
+        int totalH = og.H + bakedTopY + padTop + padBot;
+        if (totalH > 255)
+        {
+            int overflow = totalH - 255;
+            int trimBot = Math.Min(padBot, overflow);
+            padBot -= trimBot;
+            overflow -= trimBot;
+            if (overflow > 0)
+            {
+                int trimTop = Math.Min(padTop, overflow);
+                padTop -= trimTop;
+            }
+            totalH = Math.Min(255, og.H + bakedTopY + padTop + padBot);
+        }
+        outH = totalH;
 
         int fw = outW * supersample, fh = outH * supersample;
-        bool[] inside = new bool[fw * fh], outside = new bool[fw * fh];
+        int border = supersample, bw = fw + border * 2, bh = fh + border * 2;
+        bool[] inside = new bool[bw * bh], outside = new bool[bw * bh];
+        Array.Fill(outside, true);
 
         for (int fy = 0; fy < fh; fy++)
         {
-            double sy = (fy + 0.5) / supersample - sdfPad - bakedTopY - 0.5;
+            double sy = (fy + 0.5) / supersample - (padTop + bakedTopY) - 0.5;
             int iy = (int)Math.Floor(sy); double dy = sy - iy;
             double wy0 = CatmullRom(-1 - dy), wy1 = CatmullRom(-dy), wy2 = CatmullRom(1 - dy), wy3 = CatmullRom(2 - dy);
             for (int fx = 0; fx < fw; fx++)
             {
-                double sx = (fx + 0.5) / supersample - sdfPad - 0.5;
+                double sx = (fx + 0.5) / supersample - 0.5;
                 int ix = (int)Math.Floor(sx); double dx = sx - ix;
                 double acc = 0.0;
                 for (int ky = -1; ky <= 2; ky++)
@@ -1216,14 +1253,14 @@ internal sealed class AtlasBuilderService
                     }
                     acc += rowAcc * wy;
                 }
-                int idx = fy * fw + fx;
+                int idx = (fy + border) * bw + (fx + border);
                 bool isIn = acc >= 0.5;
                 inside[idx] = isIn; outside[idx] = !isIn;
             }
         }
 
-        float[] distOutSq = Edt2D(inside, fw, fh);
-        float[] distInSq  = Edt2D(outside, fw, fh);
+        float[] distOutSq = Edt2D(inside, bw, bh);
+        float[] distInSq  = Edt2D(outside, bw, bh);
         byte[] rgba = new byte[outW * outH * 4];
         float invSS = 1.0f / supersample, invSS2 = invSS * invSS;
 
@@ -1235,7 +1272,7 @@ internal sealed class AtlasBuilderService
                 int fy0 = oy * supersample, fx0 = ox * supersample;
                 for (int sy = 0; sy < supersample; sy++)
                 {
-                    int fRow = (fy0 + sy) * fw + fx0;
+                    int fRow = (fy0 + border + sy) * bw + (fx0 + border);
                     for (int sx = 0; sx < supersample; sx++)
                     {
                         int fi = fRow + sx;

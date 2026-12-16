@@ -67,6 +67,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
     private Hook<CheckFallbackCharDelegate>? _fallbackCheckHook;
     private Hook<SelectFontDelegate>?        _selectFontHook;
     private Hook<AddonFlyText.Delegates.CreateFlyText>? _createFlyTextHook;
+    private Hook<AddonNamePlate.BakePlateRenderer.Delegates.Draw>? _bakePlateDrawHook;
     private FindGlyphDelegate? _findGlyph;
 
     // FlyText-only combat numbers isolation state (Jupiter = FontGroup[4], JupiterLarge = FontGroup[5])
@@ -120,12 +121,15 @@ public sealed partial class MtsdfVectorFont : ModuleBase
 
         InitHotbarMiedingerHook();
         InitFlyTextIsolationHooks();
+        InitNamePlateLiveDrawHook();
 
         DService.Instance().Framework.Update += OnFrameworkUpdate;
 
         // Apply live DX11 MTSDF shaders & refresh hotbar caches immediately on framework thread!
         DService.Instance().Framework.RunOnFrameworkThread(() =>
         {
+            if (_bakePlateDrawHook == null)
+                InitNamePlateLiveDrawHook();
             if (_shader != null && _shader.TryAttach() && _cfg.EnableLiveShader && _shader.ApplyParameters(_cfg))
                 InvalidateNamePlateBakeCache();
             TryResolveJupiterFontGroups();
@@ -172,6 +176,9 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         _fallbackCheckHook = null;
         _findGlyph = null;
         RefreshHotbarKeybindCaches();
+        _bakePlateDrawHook?.Disable();
+        _bakePlateDrawHook?.Dispose();
+        _bakePlateDrawHook = null;
         _shader?.Dispose();
         _shader = null;
         InvalidateNamePlateBakeCache();
@@ -433,6 +440,13 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         _inFlyTextDepth = 0; // Frame-boundary safety reset
         _shader?.TickDeferredReleases();
 
+        if (_bakePlateDrawHook == null && _attachRetrySw.ElapsedMilliseconds >= 3000)
+        {
+            InitNamePlateLiveDrawHook();
+            if (_shader != null && _shader.IsFullyAttached)
+                _attachRetrySw.Restart();
+        }
+
         if (_cfg.EnableLiveShader && _shader != null && !_shader.IsFullyAttached &&
             _attachRetryCount < 20 && _attachRetrySw.ElapsedMilliseconds >= 3000)
         {
@@ -499,6 +513,66 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         }
     }
 
+    private unsafe void InitNamePlateLiveDrawHook()
+    {
+        if (_bakePlateDrawHook != null) return;
+        try
+        {
+            nint drawAddr = 0;
+            string src = "";
+
+            var staticVtbl = AddonNamePlate.BakePlateRenderer.StaticVirtualTablePointer;
+            if (staticVtbl != null && staticVtbl->Draw != null)
+            {
+                drawAddr = (nint)staticVtbl->Draw;
+                src = "StaticVtbl";
+            }
+            else
+            {
+                var mgr = RaptureAtkUnitManager.Instance();
+                var addon = mgr != null ? (AddonNamePlate*)mgr->GetAddonByName("NamePlate") : null;
+                if (addon != null && addon->BakePlate.VirtualTable != null && addon->BakePlate.VirtualTable->Draw != null)
+                {
+                    drawAddr = (nint)addon->BakePlate.VirtualTable->Draw;
+                    src = "LiveAddon";
+                }
+            }
+
+            if (drawAddr == 0)
+            {
+                DLog.Warning("[MtsdfVectorFont] BakePlateRenderer::Draw address unresolved; will retry when NamePlate loads.");
+                return;
+            }
+
+            _bakePlateDrawHook = DService.Instance().Hook.HookFromAddress<AddonNamePlate.BakePlateRenderer.Delegates.Draw>(drawAddr, BakePlateDrawDetour);
+            _bakePlateDrawHook.Enable();
+            DService.Instance().Log.Information($"[MtsdfVectorFont] NamePlate live-vector draw hook enabled via {src} @ 0x{drawAddr:X}");
+        }
+        catch (Exception ex)
+        {
+            DLog.Error($"[MtsdfVectorFont] InitNamePlateLiveDrawHook failed: {ex}");
+        }
+    }
+
+    private unsafe void BakePlateDrawDetour(AddonNamePlate.BakePlateRenderer* thisPtr, AtkTextNode* node)
+    {
+        if (thisPtr != null)
+        {
+            byte prev = thisPtr->DisableFixedFontResolution;
+            thisPtr->DisableFixedFontResolution = 1;
+            try
+            {
+                _bakePlateDrawHook!.Original(thisPtr, node);
+            }
+            finally
+            {
+                thisPtr->DisableFixedFontResolution = prev;
+            }
+            return;
+        }
+        _bakePlateDrawHook!.Original(thisPtr, node);
+    }
+
     private unsafe void InvalidateNamePlateBakeCache()
     {
         try
@@ -522,7 +596,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
             }
 
             DService.Instance().Log.Information(
-                $"[MtsdfVectorFont] NamePlate bake cache invalidated: count={invalidated} disableFixedRes={addon->BakePlate.DisableFixedFontResolution}");
+                $"[MtsdfVectorFont] NamePlate bake cache invalidated: count={invalidated} disableFixedRes={addon->BakePlate.DisableFixedFontResolution} liveHook={_bakePlateDrawHook?.IsEnabled == true}");
         }
         catch (Exception ex)
         {

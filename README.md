@@ -19,7 +19,7 @@
   * **独立战斗伤害数字 Mod（可选）**：单独打包至 `font2.tex`（国服 `texCount = 3` 安全分页，零崩溃），并支持勾选 **`战斗字体仅用于伤害飘字`**，将独立字体严格限定于伤害飘字，成就面板与角色面板等界面保持原版数字。
 * **新一代实时 DX11 渲染与名牌实时响应**
   * **真矢量膨胀描边（`0.00–3.00 px`）**：多点 SDF 膨胀采样同时作用于 `FontEdgePS` 实心描边与 `FontGlarePS` 柔和光晕，拖到 `0.00 px` 可彻底关闭描边。
-  * **头顶名牌（NamePlate）自动无闪烁刷新**：调整渲染参数后自动使游戏名牌离屏烘焙缓存失效并按新着色器重绘，告别“界面变了但名牌没反应”。
+  * **头顶名牌（NamePlate）实时矢量一致绘制**：全名牌统一走实时矢量渲染并自动刷新烘焙缓存，彻底消除多人主城名牌描边粗细不一与糊边问题，拖动参数后名牌与界面同步即时更新。
   * **双向明暗对比 + 亚像素顶点对齐**：按前景色明暗双向补偿 sRGB 混合（浅字不发虚、深字不粘连），并移除原版顶点着色器 `round_ni` 强行取整，消除小字号 ±1px 跳动。
 * **100% 还原原生 TTF / OTF 排版**
   * 完整提取 OpenType `GPOS`（含 `ValueFormat2` 与 `ZHS`/`CHN`/`JAN` 语言表）及 `kern` 字偶距表，按游戏原生 64 位二分格式精确排序写入 `.fdt`。
@@ -35,7 +35,7 @@
 
 ### 4 步完成升级
 1. **覆盖模块文件**
-   * 前往 **[Releases](../../releases)** 下载最新的 `MtsdfVectorFont_DR_LocalModule_v3.0.0.zip`。
+   * 前往 **[Releases](../../releases)** 下载最新的 `MtsdfVectorFont_DR_LocalModule_v3.0.1.zip`。
    * 解压并覆盖原目录下的 `MtsdfVectorFont.dll`（确认同一文件夹内仍保留 `msdf-atlas-gen.exe`）。
 2. **重载 DailyRoutines 插件**
    * 如果游戏正在运行，请在游戏聊天框输入 **`/xlplugins`**，找到 **DailyRoutines** 并点击**重新加载（Reload）**（或重启一次游戏）。
@@ -68,7 +68,7 @@
 * **XIVLauncherCN / Dalamud** + **Penumbra** + **DailyRoutines**
 
 ### 安装步骤
-1. 前往 **[Releases](../../releases)** 下载最新 `MtsdfVectorFont_DR_LocalModule_v3.0.0.zip`，解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 位于同一文件夹）。
+1. 前往 **[Releases](../../releases)** 下载最新 `MtsdfVectorFont_DR_LocalModule_v3.0.1.zip`，解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 位于同一文件夹）。
 2. 在游戏内打开 **DailyRoutines** → **本地模块（LocalModules）** → 添加 `MtsdfVectorFont.dll` 并启用，随后进入 **界面（Interface）** → **「高清矢量字体」**。
 3. 在 **「字库工坊」** 中选择喜欢的 **中文字体**、**西文与数字字体**（可选开启 **独立战斗伤害数字**），点击 **`生成并应用字库`**（约 25 秒自动完成校准、构建并启用至 Penumbra），然后**重启一次游戏**即可生效！
 
