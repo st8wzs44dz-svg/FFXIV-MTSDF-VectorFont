@@ -204,17 +204,24 @@ public sealed partial class MtsdfVectorFont : ModuleBase
                     _selectFontHook.Enable();
             }
 
-            if (sig.TryScanText(SIG_CREATE_FLYTEXT, out nint cfCallAddr))
+            nint createFlyTextAddr = 0;
+            if (sig.TryScanText(SIG_CREATE_FLYTEXT, out nint cfAddr))
             {
-                int rel = *(int*)(cfCallAddr + 1);
-                nint cfAddr = cfCallAddr + 5 + rel;
+                // Dalamud SigScanner.TryScanText automatically follows a leading E8 call
+                // and returns AddonFlyText::CreateFlyText directly. Only follow if pointing at raw E8.
+                if (*(byte*)cfAddr == 0xE8)
+                {
+                    int rel = *(int*)(cfAddr + 1);
+                    cfAddr = cfAddr + 5 + rel;
+                }
+                createFlyTextAddr = cfAddr;
                 _createFlyTextHook = DService.Instance().Hook.HookFromAddress<AddonFlyText.Delegates.CreateFlyText>(cfAddr, CreateFlyTextDetour);
                 if (_cfg.IsolateCombatNumbersToFlyText)
                     _createFlyTextHook.Enable();
             }
 
             SetFlyTextLifecycleListeners(_cfg.IsolateCombatNumbersToFlyText);
-            DService.Instance().Log.Information($"[MtsdfVectorFont] FlyText hooks init: fmGlobal=0x{_fontManagerGlobalPtr:X} selectHook={_selectFontHook != null} createHook={_createFlyTextHook != null} isolate={_cfg.IsolateCombatNumbersToFlyText}");
+            DService.Instance().Log.Information($"[MtsdfVectorFont] FlyText hooks init: fmGlobal=0x{_fontManagerGlobalPtr:X} selectHook={_selectFontHook != null} createHook={_createFlyTextHook != null} createAddr=0x{createFlyTextAddr:X} isolate={_cfg.IsolateCombatNumbersToFlyText}");
         }
         catch (Exception ex)
         {
