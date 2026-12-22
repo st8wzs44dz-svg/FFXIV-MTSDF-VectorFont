@@ -35,7 +35,7 @@
 
 ### 4 步完成升级
 1. **覆盖模块文件**
-   * 前往 **[Releases](../../releases)** 下载最新的 `MtsdfVectorFont_DR_LocalModule_v3.0.2.zip`。
+   * 前往 **[Releases](../../releases)** 下载最新的 `MtsdfVectorFont_DR_LocalModule_v3.0.3.zip`。
    * 解压并覆盖原目录下的 `MtsdfVectorFont.dll`（确认同一文件夹内仍保留 `msdf-atlas-gen.exe`）。
 2. **重载 DailyRoutines 插件**
    * 如果游戏正在运行，请在游戏聊天框输入 **`/xlplugins`**，找到 **DailyRoutines** 并点击**重新加载（Reload）**（或重启一次游戏）。
@@ -68,7 +68,7 @@
 * **XIVLauncherCN / Dalamud** + **Penumbra** + **DailyRoutines**
 
 ### 安装步骤
-1. 前往 **[Releases](../../releases)** 下载最新 `MtsdfVectorFont_DR_LocalModule_v3.0.2.zip`，解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 位于同一文件夹）。
+1. 前往 **[Releases](../../releases)** 下载最新 `MtsdfVectorFont_DR_LocalModule_v3.0.3.zip`，解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 位于同一文件夹）。
 2. 在游戏内打开 **DailyRoutines** → **本地模块（LocalModules）** → 添加 `MtsdfVectorFont.dll` 并启用，随后进入 **界面（Interface）** → **「高清矢量字体」**。
 3. 在 **「字库工坊」** 中选择喜欢的 **中文字体**、**西文与数字字体**（可选开启 **独立战斗伤害数字**），点击 **`生成并应用字库`**（约 25 秒自动完成校准、构建并启用至 Penumbra），然后**重启一次游戏**即可生效！
 

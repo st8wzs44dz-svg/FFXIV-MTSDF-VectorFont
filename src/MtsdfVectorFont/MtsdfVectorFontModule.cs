@@ -80,6 +80,8 @@ public sealed partial class MtsdfVectorFont : ModuleBase
     private nint _nativeJupiterLargeFont;
     private nint _combatJupiterLargeFont;
     private bool _fontGroupsResolved;
+    private nint _resolvedGroupsBase;
+    private bool _loggedUnresolvedFontGroups;
     private bool _flyTextLifecycleRegistered;
     private bool _uiCatalogLoaded;
 
@@ -89,8 +91,9 @@ public sealed partial class MtsdfVectorFont : ModuleBase
     private string _noticeMsg    = string.Empty;
     private bool   _noticeIsErr = false;
     private bool   _shaderDirty = false;
-    private readonly Stopwatch _debounceSw    = new();
-    private readonly Stopwatch _attachRetrySw = Stopwatch.StartNew();
+    private readonly Stopwatch _debounceSw       = new();
+    private readonly Stopwatch _attachRetrySw    = Stopwatch.StartNew();
+    private readonly Stopwatch _fontGroupCheckSw = Stopwatch.StartNew();
     private int _attachRetryCount;
     private CancellationTokenSource? _buildCts;
 
@@ -281,11 +284,18 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         _selectFontHook?.Dispose();
         _selectFontHook = null;
 
-        _fontGroupsResolved = false;
-        _fontGroupJupiter = 0;
-        _fontGroupJupiterLarge = 0;
-        _nativeJupiterFont = 0;
-        _combatJupiterFont = 0;
+        ResetResolvedFontGroups();
+        _loggedUnresolvedFontGroups = false;
+    }
+
+    private void ResetResolvedFontGroups()
+    {
+        _fontGroupsResolved     = false;
+        _resolvedGroupsBase     = 0;
+        _fontGroupJupiter       = 0;
+        _fontGroupJupiterLarge  = 0;
+        _nativeJupiterFont      = 0;
+        _combatJupiterFont      = 0;
         _nativeJupiterLargeFont = 0;
         _combatJupiterLargeFont = 0;
     }
@@ -312,26 +322,109 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         }
     }
 
+    private static unsafe bool IsFontReady(nint fontPtr)
+    {
+        if (fontPtr == 0) return false;
+        // Official FFXIV Font readiness gate (0x651DE1): bits 0 & 1 of [font+0x1A2] are both set
+        // only at the end of Font::LoadFdt (0x64E668) after GlyphTable (+0x178) & GlyphHashMap (+0x180) are populated.
+        byte flags = *(byte*)(fontPtr + 0x1A2);
+        if ((flags & 0x03) != 0x03) return false;
+        int glyphCount = *(int*)(fontPtr + 0x158);
+        if (glyphCount <= 0 || glyphCount > 0x40000) return false;
+        if (*(nint*)(fontPtr + 0x178) == 0) return false;
+        if ((flags & 0x04) == 0)
+        {
+            nint mapPtr = *(nint*)(fontPtr + 0x180);
+            if (mapPtr == 0 || *(nint*)(mapPtr + 0x08) == 0 || *(nint*)(mapPtr + 0x18) == 0)
+                return false;
+        }
+        return true;
+    }
+
+    private unsafe nint SafeFindGlyph(uint utf8Cp, nint fontPtr)
+    {
+        if (!IsFontReady(fontPtr)) return 0;
+
+        byte flags = *(byte*)(fontPtr + 0x1A2);
+        int glyphCount = *(int*)(fontPtr + 0x158);
+        nint tablePtr = *(nint*)(fontPtr + 0x178);
+
+        if ((flags & 0x04) != 0)
+        {
+            uint firstCp = *(byte*)(fontPtr + 0x1A3);
+            if (utf8Cp >= firstCp && utf8Cp <= 0xFF)
+            {
+                uint idx = utf8Cp - firstCp;
+                if (idx < (uint)glyphCount)
+                {
+                    nint g = tablePtr + (nint)idx * 12;
+                    return *(uint*)g == utf8Cp ? g : 0;
+                }
+            }
+            return 0;
+        }
+
+        // Direct bounds-checked scan of the 12-byte glyph table for small faces (Jupiter, JupiterLarge, MiedingerMid <= 256 glyphs):
+        // avoids native P/Invoke and StdUnorderedMap bucket dereference completely!
+        if (glyphCount <= 512)
+        {
+            for (int i = 0; i < glyphCount; i++)
+            {
+                nint g = tablePtr + (nint)i * 12;
+                if (*(uint*)g == utf8Cp)
+                    return g;
+            }
+            return 0;
+        }
+
+        return _findGlyph != null ? _findGlyph(0, utf8Cp, fontPtr) : 0;
+    }
+
     private unsafe void TryResolveJupiterFontGroups()
     {
-        if (_fontGroupsResolved || _fontManagerGlobalPtr == 0 || _findGlyph == null) return;
+        if (_fontManagerGlobalPtr == 0) return;
         try
         {
             nint fm = *(nint*)_fontManagerGlobalPtr;
-            if (fm == 0) return;
+            if (fm == 0)
+            {
+                ResetResolvedFontGroups();
+                return;
+            }
             nint fmHolder = *(nint*)(fm + 0x10);
-            if (fmHolder == 0) return;
+            if (fmHolder == 0)
+            {
+                ResetResolvedFontGroups();
+                return;
+            }
             nint groupsBase = *(nint*)fmHolder;
-            if (groupsBase == 0) return;
+            if (groupsBase == 0)
+            {
+                ResetResolvedFontGroups();
+                return;
+            }
+
+            if (_fontGroupsResolved)
+            {
+                if (groupsBase == _resolvedGroupsBase &&
+                    IsFontReady(_nativeJupiterFont) &&
+                    IsFontReady(_combatJupiterFont) &&
+                    IsFontReady(_nativeJupiterLargeFont) &&
+                    IsFontReady(_combatJupiterLargeFont))
+                    return;
+
+                ResetResolvedFontGroups();
+            }
 
             nint fg4 = groupsBase + 4 * 0x278; // FontType.Jupiter
             nint fg5 = groupsBase + 5 * 0x278; // FontType.JupiterLarge
 
-            (nint nat4, nint cb4) = InspectFontGroup(fg4);
-            (nint nat5, nint cb5) = InspectFontGroup(fg5);
+            (nint nat4, nint cb4, bool ready4) = InspectFontGroup(fg4);
+            (nint nat5, nint cb5, bool ready5) = InspectFontGroup(fg5);
 
-            if (nat4 != 0 && nat5 != 0)
+            if (ready4 && ready5 && nat4 != 0 && nat5 != 0)
             {
+                _resolvedGroupsBase     = groupsBase;
                 _fontGroupJupiter       = fg4;
                 _fontGroupJupiterLarge  = fg5;
                 _nativeJupiterFont      = nat4;
@@ -339,11 +432,13 @@ public sealed partial class MtsdfVectorFont : ModuleBase
                 _nativeJupiterLargeFont = nat5;
                 _combatJupiterLargeFont = cb5 != 0 ? cb5 : nat5;
                 _fontGroupsResolved     = true;
-                DService.Instance().Log.Information($"[MtsdfVectorFont] FlyText isolation resolved: J4(nat=0x{_nativeJupiterFont:X}, cb=0x{_combatJupiterFont:X}) J5(nat=0x{_nativeJupiterLargeFont:X}, cb=0x{_combatJupiterLargeFont:X})");
+                _loggedUnresolvedFontGroups = false;
+                DService.Instance().Log.Information($"[MtsdfVectorFont] FlyText isolation resolved: groups=0x{groupsBase:X} J4(nat=0x{_nativeJupiterFont:X}, cb=0x{_combatJupiterFont:X}) J5(nat=0x{_nativeJupiterLargeFont:X}, cb=0x{_combatJupiterLargeFont:X})");
             }
-            else
+            else if (!_loggedUnresolvedFontGroups)
             {
-                DLog.Warning($"[MtsdfVectorFont] FlyText isolation unresolved: nat4=0x{nat4:X} cb4=0x{cb4:X} nat5=0x{nat5:X} cb5=0x{cb5:X}");
+                _loggedUnresolvedFontGroups = true;
+                DService.Instance().Log.Information($"[MtsdfVectorFont] Jupiter FontGroups still loading asynchronously (ready4={ready4}, ready5={ready5}); will resolve automatically when ready.");
             }
         }
         catch (Exception ex)
@@ -352,9 +447,12 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         }
     }
 
-    private unsafe (nint NativeFont, nint CombatFont) InspectFontGroup(nint fg)
+    private unsafe (nint NativeFont, nint CombatFont, bool AllReady) InspectFontGroup(nint fg)
     {
-        nint firstNonNull = 0;
+        if (fg == 0) return (0, 0, false);
+
+        int nonNullSlots = 0;
+        nint firstReady = 0;
         nint nativeFont = 0; // page == 0 (font1.tex)
         nint combatFont = 0; // page == 1 (font2.tex)
 
@@ -365,9 +463,13 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         {
             nint fontPtr = *(nint*)(fg + (i + 8) * 16);
             if (fontPtr == 0) continue;
-            if (firstNonNull == 0) firstNonNull = fontPtr;
+            nonNullSlots++;
+            if (!IsFontReady(fontPtr))
+                return (0, 0, false);
+
+            if (firstReady == 0) firstReady = fontPtr;
             int page = -1;
-            nint g = _findGlyph!(0, (uint)'5', fontPtr);
+            nint g = SafeFindGlyph((uint)'5', fontPtr);
             if (g != 0 && *(uint*)g == (uint)'5')
                 page = *(byte*)(g + 7) >> 2;
 
@@ -375,8 +477,9 @@ public sealed partial class MtsdfVectorFont : ModuleBase
             else if (page == 1 && combatFont == 0) combatFont = fontPtr;
         }
 
-        if (nativeFont == 0) nativeFont = firstNonNull;
-        return (nativeFont, combatFont);
+        if (nonNullSlots == 0) return (0, 0, false);
+        if (nativeFont == 0) nativeFont = firstReady;
+        return (nativeFont, combatFont, nativeFont != 0);
     }
 
     private unsafe nint SelectFontDetour(nint fontGroup, byte allowCache)
@@ -387,10 +490,21 @@ public sealed partial class MtsdfVectorFont : ModuleBase
             _cfg.IsolateCombatNumbersToFlyText &&
             (*(byte*)(fontGroup + 0x268) & 0x08) != 0)
         {
+            if (_fontManagerGlobalPtr != 0)
+            {
+                nint fm = *(nint*)_fontManagerGlobalPtr;
+                nint fmHolder = fm != 0 ? *(nint*)(fm + 0x10) : 0;
+                nint groupsBase = fmHolder != 0 ? *(nint*)fmHolder : 0;
+                if (groupsBase != _resolvedGroupsBase)
+                {
+                    _fontGroupsResolved = false;
+                    return _selectFontHook!.Original(fontGroup, allowCache);
+                }
+            }
             nint chosen = fontGroup == _fontGroupJupiter
                 ? (_inFlyTextDepth > 0 ? _combatJupiterFont : _nativeJupiterFont)
                 : (_inFlyTextDepth > 0 ? _combatJupiterLargeFont : _nativeJupiterLargeFont);
-            if (chosen != 0)
+            if (chosen != 0 && (*(byte*)(chosen + 0x1A2) & 0x03) == 0x03)
             {
                 *(nint*)(fontGroup + 0x250) = chosen;
                 *(float*)(fontGroup + 0x258) = -1f;
@@ -431,9 +545,9 @@ public sealed partial class MtsdfVectorFont : ModuleBase
             if ((cp >= 0x20 && cp <= 0x7E) || cp == 0xC2BA)
             {
                 nint fontPtr = *(nint*)(checker + 0x40);
-                if (fontPtr != 0 && _findGlyph != null)
+                if (fontPtr != 0)
                 {
-                    nint g = _findGlyph(0, cp, fontPtr);
+                    nint g = SafeFindGlyph(cp, fontPtr);
                     if (g != 0 && *(uint*)g == cp)
                         return; // Keep [checker+0x61] = 1 -> render with MiedingerMid MTSDF!
                 }
@@ -447,11 +561,12 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         _inFlyTextDepth = 0; // Frame-boundary safety reset
         _shader?.TickDeferredReleases();
 
-        if (_bakePlateDrawHook == null && _attachRetrySw.ElapsedMilliseconds >= 3000)
+        if (_fontGroupCheckSw.ElapsedMilliseconds >= 1000)
         {
-            InitNamePlateLiveDrawHook();
-            if (_shader != null && _shader.IsFullyAttached)
-                _attachRetrySw.Restart();
+            _fontGroupCheckSw.Restart();
+            TryResolveJupiterFontGroups();
+            if (_bakePlateDrawHook == null)
+                InitNamePlateLiveDrawHook();
         }
 
         if (_cfg.EnableLiveShader && _shader != null && !_shader.IsFullyAttached &&

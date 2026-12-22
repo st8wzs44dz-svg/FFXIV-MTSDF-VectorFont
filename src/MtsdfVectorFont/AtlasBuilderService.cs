@@ -393,7 +393,7 @@ internal sealed class AtlasBuilderService
                     Name        = "FFXIV 4K MTSDF Vector Font (Full Engine: ChnAXIS + Hotbar + Native Vanilla AA-EDT)",
                     Author      = "MtsdfVectorFont DR Module + msdf-atlas-gen",
                     Description = $"Full-game 4K GPU MTSDF ({Path.GetFileNameWithoutExtension(cfg.CjkFontPath)} + {Path.GetFileNameWithoutExtension(cfg.LatinFontPath)}), Chn={chnPagesCnt} pages, Std={stdPagesCnt} pages.",
-                    Version     = "3.0.1",
+                    Version     = "3.0.3",
                     ModTags     = new[] { "Ui", "Font", "MTSDF", "4K" },
                     DefaultData = new { Files = modFiles }
                 };
@@ -1092,7 +1092,7 @@ internal sealed class AtlasBuilderService
             Name        = $"FFXIV Combat Damage Numbers ({Path.GetFileNameWithoutExtension(cfg.CombatFontPath)} 4K MTSDF · FlyText-Only Isolated)",
             Author      = "MtsdfVectorFont DR Module",
             Description = $"Standalone combat damage numbers in True GPU MTSDF on dedicated {cbTexName} (page {COMBAT_PAGE_INDEX}, CN tc=3 safe). Occupies ONLY jupiter_45 & jupiter_16 slots so MtsdfVectorFont DR module routes ONLY _FlyText to combat numbers while Achievements/Character/all other UIs stay 100% native vanilla Jupiter!",
-            Version     = "3.0.1",
+            Version     = "3.0.3",
             ModTags     = new[] { "Ui", "Font", "Combat", "MTSDF" },
             DefaultData = new { Files = combatFiles }
         };
