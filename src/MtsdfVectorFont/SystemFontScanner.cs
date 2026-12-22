@@ -22,14 +22,22 @@ internal static class SystemFontScanner
         // Also sweep directories directly for any fonts not registered in registry
         foreach (var dir in new[] { userFonts, sysFonts })
         {
-            if (!Directory.Exists(dir)) continue;
-            foreach (var f in Directory.EnumerateFiles(dir))
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+            try
             {
-                string ext = Path.GetExtension(f).ToLowerInvariant();
-                if (ext is not (".ttf" or ".otf" or ".ttc")) continue;
-                if (!byPath.ContainsKey(f))
-                    byPath[f] = Path.GetFileNameWithoutExtension(f);
+                foreach (var f in Directory.EnumerateFiles(dir))
+                {
+                    try
+                    {
+                        string ext = Path.GetExtension(f).ToLowerInvariant();
+                        if (ext is not (".ttf" or ".otf" or ".ttc")) continue;
+                        if (!byPath.ContainsKey(f))
+                            byPath[f] = Path.GetFileNameWithoutExtension(f);
+                    }
+                    catch { }
+                }
             }
+            catch { }
         }
 
         return byPath
@@ -46,13 +54,19 @@ internal static class SystemFontScanner
             if (key == null) return;
             foreach (var name in key.GetValueNames())
             {
-                if (key.GetValue(name) is not string val || string.IsNullOrWhiteSpace(val)) continue;
-                string fullPath = Path.IsPathRooted(val) ? val : Path.Combine(defaultDir, val);
-                string ext = Path.GetExtension(fullPath).ToLowerInvariant();
-                if (ext is not (".ttf" or ".otf" or ".ttc")) continue;
-                if (!File.Exists(fullPath)) continue;
-                if (!byPath.ContainsKey(fullPath))
-                    byPath[fullPath] = name;
+                try
+                {
+                    if (key.GetValue(name) is not string rawVal || string.IsNullOrWhiteSpace(rawVal)) continue;
+                    string val = rawVal.Trim().Trim('"');
+                    if (val.Length == 0 || val.IndexOfAny(Path.GetInvalidPathChars()) >= 0) continue;
+                    string fullPath = Path.IsPathRooted(val) ? val : Path.Combine(defaultDir, val);
+                    string ext = Path.GetExtension(fullPath).ToLowerInvariant();
+                    if (ext is not (".ttf" or ".otf" or ".ttc")) continue;
+                    if (!File.Exists(fullPath)) continue;
+                    if (!byPath.ContainsKey(fullPath))
+                        byPath[fullPath] = name;
+                }
+                catch { }
             }
         }
         catch { }

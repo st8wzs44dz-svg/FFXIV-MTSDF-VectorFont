@@ -86,6 +86,9 @@ internal unsafe static class MtsdfShaderCode
 
     public static byte[] PackShcd(byte[] tmpl, byte[] dxbc, string fileName)
     {
+        if (tmpl == null || tmpl.Length < 0x58)
+            throw new InvalidDataException($"{fileName} 模板数据长度异常");
+
         int dxbcOff = -1;
         for (int i = 0; i <= tmpl.Length - 4; i++)
         {
@@ -97,8 +100,12 @@ internal unsafe static class MtsdfShaderCode
         }
         if (dxbcOff != 0x4C && dxbcOff != 0x54)
             throw new InvalidDataException($"{fileName} 模板 DXBC 偏移异常: 0x{dxbcOff:X}");
+        if (dxbcOff + 28 > tmpl.Length)
+            throw new InvalidDataException($"{fileName} 模板 DXBC 头截断: 0x{dxbcOff:X}");
 
         int oldDxbcSz = BitConverter.ToInt32(tmpl, dxbcOff + 24);
+        if (oldDxbcSz <= 0 || dxbcOff + oldDxbcSz > tmpl.Length)
+            throw new InvalidDataException($"{fileName} 模板 DXBC 大小异常: {oldDxbcSz}");
         byte[] header = tmpl[..dxbcOff];
         byte[] tail   = tmpl[(dxbcOff + oldDxbcSz)..];
 
@@ -142,6 +149,15 @@ internal unsafe static class MtsdfShaderCode
     public static string GeneratePsHlslSource(
         float pxRange, float edgeThreshold, float outlinePx, float oledContrast, float smallBoost)
     {
+        static float ClampFinite(float v, float min, float max, float fallback) =>
+            float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+
+        pxRange       = ClampFinite(pxRange, 4.0f, 20.0f, 12.0f);
+        edgeThreshold = ClampFinite(edgeThreshold, 0.35f, 0.60f, 0.492f);
+        outlinePx     = ClampFinite(outlinePx, 0.0f, 3.0f, 1.35f);
+        oledContrast  = ClampFinite(oledContrast, 0.0f, 0.60f, 0.26f);
+        smallBoost    = ClampFinite(smallBoost, 0.0f, 1.0f, 0.65f);
+
         static string F(float v) => v.ToString("0.0000", CultureInfo.InvariantCulture);
         return $$"""
         Texture2D    g_Texture : register(t0);

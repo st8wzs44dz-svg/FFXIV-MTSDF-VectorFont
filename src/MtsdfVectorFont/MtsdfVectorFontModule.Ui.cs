@@ -13,79 +13,101 @@ namespace DailyRoutines.ModulesLocal;
 
 public sealed partial class MtsdfVectorFont
 {
-    private const int FontSlotCjk     = 0;
-    private const int FontSlotLatin   = 1;
-    private const int FontSlotCombat  = 2;
-    private const int FontSlotMsdfExe = 3;
+    private const int FontSlotCjk      = 0;
+    private const int FontSlotLatin    = 1;
+    private const int FontSlotHotbar   = 2;
+    private const int FontSlotCooldown = 3;
+    private const int FontSlotCurrency = 4;
+    private const int FontSlotCombat   = 5;
+    private const int FontSlotMsdfExe  = 6;
 
     private int _fileDialogOpen;
     private readonly object _pickedLock = new();
     private (int Slot, string Path)? _pendingPickedFont;
 
-    private bool _mainModExistsCache;
+    private bool _chnExistsCache;
+    private bool _fullModExistsCache;
     private bool _msdfExeFoundCache;
     private readonly Stopwatch _mainModCheckSw = new();
 
     private readonly record struct BuildPlan(
-        bool MainExists,
+        bool ChnExists,
+        bool FullModExists,
         bool MsdfExeFound,
+        bool NeedsMsdfExe,
         bool MissingCjk,
         bool MissingLatin,
+        bool MissingHotbar,
+        bool MissingCooldown,
+        bool MissingCurrency,
         bool MissingCombat,
-        bool MainDirty,
-        bool CombatDirty,
+        bool ChnDirty,
+        bool StdDirty,
         bool UseFastBuild,
         bool NeedsAutoCalibrate)
     {
-        public bool HasMissingFiles => MissingCjk || MissingLatin || MissingCombat;
-        public bool HasAnyDirty => MainDirty || CombatDirty;
+        public bool HasMissingFiles => MissingCjk || MissingLatin || MissingHotbar || MissingCooldown || MissingCurrency || MissingCombat;
+        public bool HasMissingTool  => NeedsMsdfExe && !MsdfExeFound;
+        public bool HasAnyDirty     => ChnDirty || StdDirty;
     }
 
-    private void InitializeBaselineSignaturesIfNeeded()
-    {
-        if (!string.IsNullOrEmpty(_cfg.LastBuiltMainSignature))
-            return;
-
-        string? modRoot = PenumbraBridge.GetModDirectory();
-        bool hasV3Main = !string.IsNullOrWhiteSpace(modRoot) &&
-                         File.Exists(Path.Combine(modRoot, _cfg.ModFolderName, "common", "font", "chnaxis_360.fdt")) &&
-                         File.Exists(Path.Combine(modRoot, _cfg.ModFolderName, "common", "font", "miedingermid_36.fdt"));
-        if (hasV3Main)
-        {
-            _cfg.MarkBuilt(builtMain: true, builtCombat: true, exportedShaders: _cfg.IncludeShcdInMod);
-            SaveConfig(_cfg);
-        }
-    }
-
-    private (bool MainExists, bool MsdfExeFound) RefreshModAndToolStatus(bool force = false)
+    private (bool ChnExists, bool FullModExists, bool MsdfExeFound) RefreshModAndToolStatus(bool force = false)
     {
         if (!force && _mainModCheckSw.IsRunning && _mainModCheckSw.ElapsedMilliseconds < 2000)
-            return (_mainModExistsCache, _msdfExeFoundCache);
+            return (_chnExistsCache, _fullModExistsCache, _msdfExeFoundCache);
 
         _mainModCheckSw.Restart();
         string? modRoot = PenumbraBridge.GetModDirectory();
-        _mainModExistsCache = !string.IsNullOrWhiteSpace(modRoot) &&
-                              File.Exists(Path.Combine(modRoot, _cfg.ModFolderName, "common", "font", "chnaxis_360.fdt"));
+        if (!string.IsNullOrWhiteSpace(modRoot))
+        {
+            string fontDir = Path.Combine(modRoot, _cfg.ModFolderName, "common", "font");
+            bool hasChn = File.Exists(Path.Combine(fontDir, "chnaxis_360.fdt")) &&
+                          File.Exists(Path.Combine(fontDir, "font_chn_1.tex"));
+            bool hasAxis = File.Exists(Path.Combine(fontDir, "axis_36.fdt")) &&
+                           File.Exists(Path.Combine(fontDir, "font1.tex"));
+            _chnExistsCache = hasChn || hasAxis;
+            _fullModExistsCache = _chnExistsCache &&
+                                  File.Exists(Path.Combine(fontDir, "miedingermid_36.fdt")) &&
+                                  File.Exists(Path.Combine(fontDir, "jupiter_46.fdt")) &&
+                                  File.Exists(Path.Combine(fontDir, "jupiter_90.fdt")) &&
+                                  File.Exists(Path.Combine(fontDir, "font1.tex"));
+        }
+        else
+        {
+            _chnExistsCache = false;
+            _fullModExistsCache = false;
+        }
         _msdfExeFoundCache = AtlasBuilderService.LocateMsdfAtlasGen(_cfg, ConfigDirectoryPath).ExePath != null;
-        return (_mainModExistsCache, _msdfExeFoundCache);
+        return (_chnExistsCache, _fullModExistsCache, _msdfExeFoundCache);
     }
+
+    private static bool IsMissingFont(bool replace, string path) =>
+        replace && (string.IsNullOrWhiteSpace(path) || !File.Exists(path));
 
     private BuildPlan ComputeBuildPlan()
     {
-        var (mainExists, msdfExeFound) = RefreshModAndToolStatus();
-        bool missingCjk = string.IsNullOrWhiteSpace(_cfg.CjkFontPath) || !File.Exists(_cfg.CjkFontPath);
-        bool missingLat = string.IsNullOrWhiteSpace(_cfg.LatinFontPath) || !File.Exists(_cfg.LatinFontPath);
-        bool missingCombat = _cfg.BuildStandaloneCombatMod &&
-                             (string.IsNullOrWhiteSpace(_cfg.CombatFontPath) || !File.Exists(_cfg.CombatFontPath));
+        var (chnExists, fullModExists, msdfExeFound) = RefreshModAndToolStatus();
+        bool needsExe = _cfg.RequiresMsdfAtlasGen();
 
-        bool mainDirty = !mainExists ||
-                         !string.Equals(_cfg.LastBuiltMainSignature, _cfg.ComputeMainBuildSignature(), StringComparison.Ordinal);
-        bool combatDirty = !string.Equals(_cfg.LastBuiltCombatSignature, _cfg.ComputeCombatBuildSignature(), StringComparison.Ordinal);
+        bool missingCjk      = IsMissingFont(_cfg.ReplaceCjk, _cfg.CjkFontPath);
+        bool missingLatin    = IsMissingFont(_cfg.ReplaceLatin, _cfg.LatinFontPath);
+        bool missingHotbar   = IsMissingFont(_cfg.ReplaceHotbarMiedingerMid, _cfg.HotbarFontPath);
+        bool missingCooldown = IsMissingFont(_cfg.ReplaceCooldownTrumpGothic, _cfg.CooldownFontPath);
+        bool missingCurrency = IsMissingFont(_cfg.ReplaceCurrencyMeidinger, _cfg.CurrencyFontPath);
+        bool missingCombat   = IsMissingFont(_cfg.ReplaceCombatJupiter, _cfg.CombatFontPath);
 
-        bool useFastBuild = !mainDirty && combatDirty && mainExists;
-        bool needsAutoCalibrate = mainDirty && !_cfg.ManualTypographyOverride;
+        bool chnDirty = !chnExists ||
+                        !string.Equals(_cfg.LastBuiltChnAxisSignature, _cfg.ComputeChnAxisSignature(), StringComparison.Ordinal);
+        bool stdDirty = !fullModExists ||
+                        !string.Equals(_cfg.LastBuiltStdFontsSignature, _cfg.ComputeStdFontsSignature(), StringComparison.Ordinal);
 
-        return new BuildPlan(mainExists, msdfExeFound, missingCjk, missingLat, missingCombat, mainDirty, combatDirty, useFastBuild, needsAutoCalibrate);
+        bool useFastBuild = !chnDirty && stdDirty && chnExists;
+        bool needsAutoCalibrate = chnDirty && _cfg.ReplaceLatin && !_cfg.ManualTypographyOverride;
+
+        return new BuildPlan(
+            chnExists, fullModExists, msdfExeFound, needsExe,
+            missingCjk, missingLatin, missingHotbar, missingCooldown, missingCurrency, missingCombat,
+            chnDirty, stdDirty, useFastBuild, needsAutoCalibrate);
     }
 
     private bool IsShaderUnsavedToStartup() =>
@@ -111,6 +133,7 @@ public sealed partial class MtsdfVectorFont
                     _cfg.CjkFontPath = path;
                     _cfg.ManualTypographyOverride = false;
                 }
+                _cfg.ReplaceCjk = true;
                 break;
             case FontSlotLatin:
                 if (!string.Equals(_cfg.LatinFontPath, path, StringComparison.OrdinalIgnoreCase))
@@ -118,17 +141,33 @@ public sealed partial class MtsdfVectorFont
                     _cfg.LatinFontPath = path;
                     _cfg.ManualTypographyOverride = false;
                 }
+                _cfg.ReplaceLatin = true;
+                break;
+            case FontSlotHotbar:
+                _cfg.HotbarFontPath = path;
+                _cfg.ReplaceHotbarMiedingerMid = true;
+                break;
+            case FontSlotCooldown:
+                _cfg.CooldownFontPath = path;
+                _cfg.ReplaceCooldownTrumpGothic = true;
+                break;
+            case FontSlotCurrency:
+                _cfg.CurrencyFontPath = path;
+                _cfg.ReplaceCurrencyMeidinger = true;
                 break;
             case FontSlotCombat:
                 _cfg.CombatFontPath = path;
+                _cfg.ReplaceCombatJupiter = true;
                 break;
             case FontSlotMsdfExe:
                 _cfg.MsdfAtlasGenPath = path;
+                _cfg.Sanitize();
                 RefreshModAndToolStatus(force: true);
                 SaveConfig(_cfg);
                 SetNotice($"已指定生成工具：{Path.GetFileName(path)}", false);
                 return;
         }
+        _cfg.Sanitize();
         SaveConfig(_cfg);
         SetNotice($"已选择字体文件：{Path.GetFileName(path)}", false);
     }
@@ -153,9 +192,13 @@ public sealed partial class MtsdfVectorFont
                 };
                 if (!string.IsNullOrWhiteSpace(currentPath))
                 {
-                    string? dir = Path.GetDirectoryName(currentPath);
-                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-                        dlg.InitialDirectory = dir;
+                    try
+                    {
+                        string? dir = Path.GetDirectoryName(currentPath);
+                        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                            dlg.InitialDirectory = dir;
+                    }
+                    catch { }
                 }
                 if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.FileName))
                 {
@@ -184,7 +227,7 @@ public sealed partial class MtsdfVectorFont
         {
             _uiCatalogLoaded = true;
             _fonts = SystemFontScanner.ScanInstalledFonts();
-            _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName, _cfg.CombatModFolderName, _cfg.BuildStandaloneCombatMod);
+            _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
             RefreshModAndToolStatus(force: true);
         }
 
@@ -287,56 +330,115 @@ public sealed partial class MtsdfVectorFont
     {
         bool busy = _builder!.IsBusy;
 
-        ImGui.TextColored(dim, "选择喜欢的字体并生成字库，完成后重启游戏即可生效。");
+        ImGui.TextColored(dim, "每项字体均可独立选择「替换」为自定义字体，或「保留原版」（保持原版造型并高清矢量化）。");
         ImGui.Spacing();
 
-        ImGui.TextUnformatted("字体搭配");
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("字体设置（统一打包至单个主字库 Mod）");
         ImGui.SameLine();
         if (ImGui.SmallButton("刷新系统字体"))
         {
             _fonts = SystemFontScanner.ScanInstalledFonts();
-            _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName, _cfg.CombatModFolderName, _cfg.BuildStandaloneCombatMod);
+            _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
+            _preview?.ClearCustomCache();
             RefreshModAndToolStatus(force: true);
             SetNotice($"已扫描 {_fonts.Count} 个系统字体。", false);
         }
 
-        string cjkPath = _cfg.CjkFontPath;
-        if (DrawFontPickerRow("中文字体", FontSlotCjk, ref cjkPath, ref _cjkSearch, 320f, plan.MissingCjk, red, "用于中文正文与界面说明的主字体。"))
-        {
-            _cfg.CjkFontPath = cjkPath;
-            _cfg.ManualTypographyOverride = false;
-            SaveConfig(_cfg);
-        }
-
-        string latPath = _cfg.LatinFontPath;
-        if (DrawFontPickerRow("西文与数字", FontSlotLatin, ref latPath, ref _latSearch, 320f, plan.MissingLatin, red, "用于英文字母、普通数字与半角标点符号。"))
-        {
-            _cfg.LatinFontPath = latPath;
-            _cfg.ManualTypographyOverride = false;
-            SaveConfig(_cfg);
-        }
-
         ImGui.Spacing();
 
-        bool buildCombat = _cfg.BuildStandaloneCombatMod;
-        if (ImGui.Checkbox("独立战斗伤害数字", ref buildCombat))
-        {
-            _cfg.BuildStandaloneCombatMod = buildCombat;
-            SaveConfig(_cfg);
-            _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName, _cfg.CombatModFolderName, _cfg.BuildStandaloneCombatMod);
-        }
-        DrawTooltip("单独生成战斗数字字库 Mod，可在 Penumbra 中与主字库分开管理。");
+        bool changed = false;
+        var style = ImGui.GetStyle();
+        float fontSize = ImGui.GetFontSize();
+        float padX = style.FramePadding.X;
+        float repBtnW = ImGui.CalcTextSize("替换").X + padX * 2.4f;
+        float vanBtnW = ImGui.CalcTextSize("保留原版").X + padX * 2.4f;
+        float browseBtnW = ImGui.CalcTextSize("浏览…").X + padX * 2.4f;
+        float sliderW = fontSize * 14f;
 
-        if (_cfg.BuildStandaloneCombatMod)
+        ImGui.PushStyleVar(ImGuiStyleVar.CellPadding, new Vector2(style.CellPadding.X + 2f, style.CellPadding.Y + 2f));
+        if (ImGui.BeginTable("##FontCategoryTable", 3, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoSavedSettings))
         {
-            ImGui.Indent(20f);
-            string cbPath = _cfg.CombatFontPath;
-            if (DrawFontPickerRow("战斗数字字体", FontSlotCombat, ref cbPath, ref _combatSearch, 300f, plan.MissingCombat, red, "用于战斗伤害飘字的独立数字字体。"))
+            ImGui.TableSetupColumn("FontLabel", ImGuiTableColumnFlags.WidthFixed);
+            ImGui.TableSetupColumn("FontMode", ImGuiTableColumnFlags.WidthFixed);
+            ImGui.TableSetupColumn("FontPicker", ImGuiTableColumnFlags.WidthStretch);
+
+            bool repCjk = _cfg.ReplaceCjk;
+            string cjkPath = _cfg.CjkFontPath;
+            if (DrawFontCategoryRow("中文字体", FontSlotCjk, ref repCjk, ref cjkPath, plan.MissingCjk,
+                    repBtnW, vanBtnW, browseBtnW, fontSize, style.ItemSpacing.X, red, dim,
+                    "用于对话、任务、聊天与头顶名牌等中文正文。"))
             {
-                _cfg.CombatFontPath = cbPath;
-                SaveConfig(_cfg);
+                _cfg.ReplaceCjk = repCjk;
+                _cfg.CjkFontPath = cjkPath;
+                _cfg.ManualTypographyOverride = false;
+                changed = true;
             }
-            ImGui.Unindent(20f);
+
+            bool repLat = _cfg.ReplaceLatin;
+            string latPath = _cfg.LatinFontPath;
+            if (DrawFontCategoryRow("西文与常规数字", FontSlotLatin, ref repLat, ref latPath, plan.MissingLatin,
+                    repBtnW, vanBtnW, browseBtnW, fontSize, style.ItemSpacing.X, red, dim,
+                    "用于聊天、说明与属性面板中的英文字母、普通数字与半角符号。"))
+            {
+                _cfg.ReplaceLatin = repLat;
+                _cfg.LatinFontPath = latPath;
+                _cfg.ManualTypographyOverride = false;
+                changed = true;
+            }
+
+            bool repHotbar = _cfg.ReplaceHotbarMiedingerMid;
+            string hotbarPath = _cfg.HotbarFontPath;
+            if (DrawFontCategoryRow("快捷栏与小号数字", FontSlotHotbar, ref repHotbar, ref hotbarPath, plan.MissingHotbar,
+                    repBtnW, vanBtnW, browseBtnW, fontSize, style.ItemSpacing.X, red, dim,
+                    "用于快捷栏键位、技能蓝耗、充能层数、物品数量与等级小字。"))
+            {
+                _cfg.ReplaceHotbarMiedingerMid = repHotbar;
+                _cfg.HotbarFontPath = hotbarPath;
+                changed = true;
+            }
+
+            bool repCd = _cfg.ReplaceCooldownTrumpGothic;
+            string cdPath = _cfg.CooldownFontPath;
+            if (DrawFontCategoryRow("技能冷却与倒计时", FontSlotCooldown, ref repCd, ref cdPath, plan.MissingCooldown,
+                    repBtnW, vanBtnW, browseBtnW, fontSize, style.ItemSpacing.X, red, dim,
+                    "用于技能图标上的冷却秒数、开场倒计时与副本标题大字。"))
+            {
+                _cfg.ReplaceCooldownTrumpGothic = repCd;
+                _cfg.CooldownFontPath = cdPath;
+                changed = true;
+            }
+
+            bool repCur = _cfg.ReplaceCurrencyMeidinger;
+            string curPath = _cfg.CurrencyFontPath;
+            if (DrawFontCategoryRow("金币与状态数字", FontSlotCurrency, ref repCur, ref curPath, plan.MissingCurrency,
+                    repBtnW, vanBtnW, browseBtnW, fontSize, style.ItemSpacing.X, red, dim,
+                    "用于金币货币与部分界面状态栏数字。"))
+            {
+                _cfg.ReplaceCurrencyMeidinger = repCur;
+                _cfg.CurrencyFontPath = curPath;
+                changed = true;
+            }
+
+            bool repCombat = _cfg.ReplaceCombatJupiter;
+            string combatPath = _cfg.CombatFontPath;
+            if (DrawFontCategoryRow("战斗伤害与标题", FontSlotCombat, ref repCombat, ref combatPath, plan.MissingCombat,
+                    repBtnW, vanBtnW, browseBtnW, fontSize, style.ItemSpacing.X, red, dim,
+                    "用于战斗伤害飘字、暴击大数字与区域/章节艺术标题（全字号统一生效）。"))
+            {
+                _cfg.ReplaceCombatJupiter = repCombat;
+                _cfg.CombatFontPath = combatPath;
+                changed = true;
+            }
+
+            ImGui.EndTable();
+        }
+        ImGui.PopStyleVar();
+
+        if (changed)
+        {
+            _cfg.Sanitize();
+            SaveConfig(_cfg);
         }
 
         ImGui.Spacing();
@@ -358,12 +460,22 @@ public sealed partial class MtsdfVectorFont
             DrawTooltip("1:1 保留豆芽/皇冠等游戏图标、《》书名号、装饰符号与圆圈/罗马数字。");
 
             ImGui.Separator();
-            ImGui.TextColored(dim, _cfg.ManualTypographyOverride
-                ? "当前排版：已手动微调（生成字库时将保留您的自定义偏移）"
-                : "当前排版：自动校准（更换字体后生成时会自动匹配中英基线）");
+
+            if (!_cfg.ReplaceLatin)
+            {
+                ImGui.TextColored(dim, "（西文当前为「保留原版」，将直接使用游戏原生排版位置）");
+            }
+            else
+            {
+                ImGui.TextColored(dim, _cfg.ManualTypographyOverride
+                    ? "当前排版：已手动微调（生成字库时将保留您的自定义偏移）"
+                    : "当前排版：自动校准（更换字体后生成时会自动匹配中英基线）");
+            }
+
+            ImGui.BeginDisabled(!_cfg.ReplaceLatin);
 
             float fLatSz = (float)_cfg.LatinSize;
-            ImGui.SetNextItemWidth(220);
+            ImGui.SetNextItemWidth(sliderW);
             if (ImGui.SliderFloat("西文字号", ref fLatSz, 42.0f, 58.0f, "%.1f pt"))
             {
                 _cfg.LatinSize = fLatSz;
@@ -373,7 +485,7 @@ public sealed partial class MtsdfVectorFont
             DrawTooltip("相对于中文 48pt 字库的西文/数字大小。");
 
             float fLatY = (float)_cfg.LatinYOffset;
-            ImGui.SetNextItemWidth(220);
+            ImGui.SetNextItemWidth(sliderW);
             if (ImGui.SliderFloat("西文上下偏移", ref fLatY, -5.0f, 5.0f, "%+.1f px"))
             {
                 _cfg.LatinYOffset = fLatY;
@@ -383,7 +495,7 @@ public sealed partial class MtsdfVectorFont
             DrawTooltip("微调西文字母与数字的上下基线位置。");
 
             float fBrkY = (float)_cfg.BracketYOffset;
-            ImGui.SetNextItemWidth(220);
+            ImGui.SetNextItemWidth(sliderW);
             if (ImGui.SliderFloat("括号上下偏移", ref fBrkY, -5.0f, 5.0f, "%+.1f px"))
             {
                 _cfg.BracketYOffset = fBrkY;
@@ -393,7 +505,7 @@ public sealed partial class MtsdfVectorFont
             DrawTooltip("微调半角括号 () [] {} 的上下位置。");
 
             float fColY = (float)_cfg.ColonYOffset;
-            ImGui.SetNextItemWidth(220);
+            ImGui.SetNextItemWidth(sliderW);
             if (ImGui.SliderFloat("冒号上下偏移", ref fColY, -6.0f, 3.0f, "%+.1f px"))
             {
                 _cfg.ColonYOffset = fColY;
@@ -402,8 +514,10 @@ public sealed partial class MtsdfVectorFont
             }
             DrawTooltip("微调半角冒号 : 的上下居中位置。");
 
+            ImGui.EndDisabled();
+
             int vPad = _cfg.VanillaLeftPad;
-            ImGui.SetNextItemWidth(220);
+            ImGui.SetNextItemWidth(sliderW);
             if (ImGui.SliderInt("原版符号左间距", ref vPad, 0, 8, "%d px"))
             {
                 _cfg.VanillaLeftPad = vPad;
@@ -412,51 +526,68 @@ public sealed partial class MtsdfVectorFont
             }
             DrawTooltip("调整保留原版符号的左侧边距。");
 
-            if (advChanged) SaveConfig(_cfg);
+            if (advChanged)
+            {
+                _cfg.Sanitize();
+                SaveConfig(_cfg);
+            }
 
-            bool disableTools = busy || !plan.MsdfExeFound;
-            if (disableTools) ImGui.BeginDisabled();
+            bool disableCal = busy || !_cfg.ReplaceLatin || !plan.MsdfExeFound;
+            if (disableCal) ImGui.BeginDisabled();
             if (ImGui.SmallButton("立即自动校准基线"))
             {
+                var calCfg = _cfg.Clone();
                 var ct = ResetBuildCts();
                 _ = Task.Run(async () =>
                 {
-                    var (ok, msg) = await _builder.CalibrateOpticalAlignmentAsync(_cfg, ct);
-                    if (ok)
+                    var (ok, msg) = await _builder.CalibrateOpticalAlignmentAsync(calCfg, ct);
+                    await DService.Instance().Framework.RunOnFrameworkThread(() =>
                     {
-                        _cfg.ManualTypographyOverride = false;
-                        SaveConfig(_cfg);
-                    }
-                    SetNotice(msg, !ok);
+                        if (ok)
+                        {
+                            _cfg.LatinSize                = calCfg.LatinSize;
+                            _cfg.LatinYOffset             = calCfg.LatinYOffset;
+                            _cfg.BracketYOffset           = calCfg.BracketYOffset;
+                            _cfg.ColonYOffset             = calCfg.ColonYOffset;
+                            _cfg.VanillaLeftPad           = calCfg.VanillaLeftPad;
+                            _cfg.ManualTypographyOverride = false;
+                            _cfg.Sanitize();
+                            SaveConfig(_cfg);
+                        }
+                        SetNotice(msg, !ok);
+                    });
                 });
             }
             DrawTooltip("立即测算西文字号与垂直偏移，并恢复自动校准模式。");
+            if (disableCal) ImGui.EndDisabled();
+
             ImGui.SameLine();
             if (ImGui.SmallButton("恢复默认排版"))
             {
-                _cfg.LatinSize      = 50.0;
-                _cfg.LatinYOffset   = 0.8;
-                _cfg.BracketYOffset = -0.5;
-                _cfg.ColonYOffset   = -2.5;
-                _cfg.VanillaLeftPad = 2;
+                _cfg.LatinSize                = 50.0;
+                _cfg.LatinYOffset             = 0.8;
+                _cfg.BracketYOffset           = -0.5;
+                _cfg.ColonYOffset             = -2.5;
+                _cfg.VanillaLeftPad           = 2;
                 _cfg.ManualTypographyOverride = false;
                 SaveConfig(_cfg);
                 SetNotice("已恢复默认排版设置。", false);
             }
+
+            bool disableForce = busy || plan.HasMissingTool || plan.HasMissingFiles;
+            if (disableForce) ImGui.BeginDisabled();
             ImGui.SameLine();
             if (ImGui.SmallButton("强制完整重建"))
-            {
                 StartSmartBuild(forceFull: true, plan);
-            }
-            DrawTooltip("忽略增量判断，强制重新生成全套中文、西文、扩展字体与战斗数字。");
-            if (disableTools) ImGui.EndDisabled();
+            DrawTooltip("忽略增量判断，强制重新生成全部 6 项字体与图标。");
+            if (disableForce) ImGui.EndDisabled();
 
             ImGui.Unindent(8f);
         }
 
         ImGui.Separator();
 
-        if (!plan.MsdfExeFound)
+        if (plan.HasMissingTool)
         {
             ImGui.TextColored(red, "未检测到生成工具 msdf-atlas-gen.exe，请确保它与模块 DLL 在同一文件夹，或手动指定。");
             ImGui.SameLine();
@@ -466,26 +597,28 @@ public sealed partial class MtsdfVectorFont
 
         string planSummary;
         Vector4 planColor;
-        if (!plan.MsdfExeFound)
+        if (plan.HasMissingTool)
         {
-            planSummary = "缺少生成工具 msdf-atlas-gen.exe，暂无法生成字库。";
+            planSummary = "缺少生成工具 msdf-atlas-gen.exe，暂无法生成自定义字体（全部选择「保留原版」可无需此工具）。";
             planColor = red;
         }
         else if (plan.HasMissingFiles)
         {
-            planSummary = "请先补全上方标红的缺失字体文件后再生成。";
+            planSummary = "请先补全上方标红的缺失字体文件，或将其切换为「保留原版」。";
             planColor = red;
         }
         else if (plan.UseFastBuild)
         {
-            planSummary = "仅战斗数字设置已变更：点击后将自动快速更新（约 3 秒）。";
+            planSummary = "仅界面/战斗扩展字体已变更：点击后将自动快速更新（约 5 秒），并自动停用旧版独立战斗数字 Mod。";
             planColor = yellow;
         }
-        else if (plan.MainDirty)
+        else if (plan.ChnDirty)
         {
-            planSummary = plan.NeedsAutoCalibrate
-                ? "点击后将自动校准中英基线并完整生成字库（约 25 秒）。"
-                : "点击后将保留自定义排版并完整生成字库（约 25 秒）。";
+            planSummary = plan.NeedsMsdfExe
+                ? (plan.NeedsAutoCalibrate
+                    ? "点击后将自动校准基线并生成统一字库（约 25 秒），完成后重启游戏生效。"
+                    : "点击后将生成统一字库（约 25 秒），完成后重启游戏生效。")
+                : "当前全部字体为「保留原版」高清矢量化，点击后无需外部工具即可生成。";
             planColor = yellow;
         }
         else
@@ -495,19 +628,20 @@ public sealed partial class MtsdfVectorFont
         }
         ImGui.TextColored(planColor, planSummary);
 
-        bool disablePrimary = busy || plan.HasMissingFiles || !plan.MsdfExeFound;
+        bool disablePrimary = busy || plan.HasMissingFiles || plan.HasMissingTool;
         if (disablePrimary) ImGui.BeginDisabled();
         int pushed = BeginAccentButton(!disablePrimary && plan.HasAnyDirty);
-        if (ImGui.Button("生成并应用字库", new Vector2(180, 30)))
+        float primaryBtnW = Math.Max(ImGui.CalcTextSize("生成并应用字库").X + padX * 4f, fontSize * 10f);
+        if (ImGui.Button("生成并应用字库", new Vector2(primaryBtnW, ImGui.GetFrameHeight() * 1.25f)))
             StartSmartBuild(forceFull: false, plan);
         EndAccentButton(pushed);
-        DrawTooltip("全自动完成基线校准（如未手动微调）、字库生成并注册到 Penumbra。");
+        DrawTooltip("全自动完成校准、统一打包至主字库 Mod、停用旧版独立战斗数字 Mod 并注册到 Penumbra。");
         if (disablePrimary) ImGui.EndDisabled();
 
         if (busy || (_builder.Progress > 0f && _builder.Progress < 1f))
         {
             ImGui.Spacing();
-            ImGui.ProgressBar(_builder.Progress, new Vector2(360, 18), $"{(int)(_builder.Progress * 100)}%");
+            ImGui.ProgressBar(_builder.Progress, new Vector2(fontSize * 20f, ImGui.GetFrameHeight()), $"{(int)(_builder.Progress * 100)}%");
             if (busy)
             {
                 ImGui.SameLine();
@@ -518,50 +652,247 @@ public sealed partial class MtsdfVectorFont
         }
     }
 
+    private bool DrawFontCategoryRow(
+        string label, int slot, ref bool replaceMode, ref string fontPath, bool isMissing,
+        float repBtnW, float vanBtnW, float browseBtnW, float fontSize, float itemSpacingX,
+        Vector4 red, Vector4 dim, string tooltip)
+    {
+        bool changed = false;
+        ImGui.TableNextRow();
+
+        ImGui.TableSetColumnIndex(0);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        DrawFontCompareTooltip(slot, replaceMode, fontPath, tooltip, dim);
+
+        ImGui.TableSetColumnIndex(1);
+        int pRep = BeginModeToggleButton(replaceMode);
+        if (ImGui.Button($"替换##rep_{slot}", new Vector2(repBtnW, 0f)))
+        {
+            if (!replaceMode) { replaceMode = true; changed = true; }
+        }
+        EndAccentButton(pRep);
+
+        ImGui.SameLine(0f, 4f);
+        int pVan = BeginModeToggleButton(!replaceMode);
+        if (ImGui.Button($"保留原版##van_{slot}", new Vector2(vanBtnW, 0f)))
+        {
+            if (replaceMode) { replaceMode = false; changed = true; }
+        }
+        EndAccentButton(pVan);
+
+        ImGui.TableSetColumnIndex(2);
+        float prevH = ImGui.GetFrameHeight() * 1.15f;
+        float prevW = prevH * ((float)FontPreviewService.PREVIEW_W / FontPreviewService.PREVIEW_H);
+        if (replaceMode)
+        {
+            float avail = ImGui.GetContentRegionAvail().X;
+            bool sameLinePreview = avail >= fontSize * 10f + browseBtnW + prevW + itemSpacingX * 2f;
+            float comboW = sameLinePreview
+                ? Math.Clamp(avail - browseBtnW - prevW - itemSpacingX * 2f, fontSize * 10f, fontSize * 20f)
+                : Math.Clamp(avail - browseBtnW - itemSpacingX, fontSize * 10f, fontSize * 22f);
+
+            if (DrawCompactFontPicker(slot, ref fontPath, ref _searchBufs[slot], comboW, browseBtnW, fontSize, tooltip))
+                changed = true;
+
+            var customWrap = isMissing ? null : _preview?.GetCustomPreview(slot, fontPath);
+            if (sameLinePreview)
+                ImGui.SameLine(0f, itemSpacingX);
+            else
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(dim, "预览");
+                ImGui.SameLine(0f, 6f);
+            }
+
+            if (customWrap != null)
+            {
+                ImGui.Image(customWrap.Handle, new Vector2(prevW, prevH));
+                DrawFontCompareTooltip(slot, replaceMode, fontPath, tooltip, dim);
+            }
+            else if (!isMissing)
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(dim, "（无法预览此字体）");
+            }
+
+            if (isMissing)
+                ImGui.TextColored(red, "未找到所选字体文件，请重新选择或切换为「保留原版」。");
+        }
+        else
+        {
+            var vanWrap = _preview?.GetVanillaPreview(slot);
+            if (vanWrap != null)
+            {
+                ImGui.Image(vanWrap.Handle, new Vector2(prevW, prevH));
+                DrawFontCompareTooltip(slot, replaceMode, fontPath, tooltip, dim);
+                ImGui.SameLine(0f, 6f);
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(dim, "游戏原版");
+            }
+            else
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(dim, "保留原版造型（高清矢量化）");
+            }
+        }
+
+        return changed;
+    }
+
+    private void DrawFontCompareTooltip(int slot, bool replaceMode, string fontPath, string desc, Vector4 dim)
+    {
+        if (!ImGui.IsItemHovered()) return;
+        float bigH = ImGui.GetFrameHeight() * 1.65f;
+        float bigW = bigH * ((float)FontPreviewService.PREVIEW_W / FontPreviewService.PREVIEW_H);
+        var bigSz = new Vector2(bigW, bigH);
+
+        ImGui.BeginTooltip();
+        ImGui.PushTextWrapPos(Math.Max(bigW + 16f, ImGui.GetFontSize() * 21f));
+        ImGui.TextUnformatted(desc);
+        ImGui.Spacing();
+
+        var vanWrap = _preview?.GetVanillaPreview(slot);
+        if (vanWrap != null)
+        {
+            ImGui.TextColored(dim, "游戏原版样式：");
+            ImGui.Image(vanWrap.Handle, bigSz);
+        }
+
+        if (replaceMode && !string.IsNullOrWhiteSpace(fontPath) && File.Exists(fontPath))
+        {
+            var customWrap = _preview?.GetCustomPreview(slot, fontPath);
+            if (customWrap != null)
+            {
+                if (vanWrap != null) ImGui.Spacing();
+                ImGui.TextColored(dim, $"当前替换：{Path.GetFileName(fontPath)}");
+                ImGui.Image(customWrap.Handle, bigSz);
+            }
+        }
+
+        ImGui.PopTextWrapPos();
+        ImGui.EndTooltip();
+    }
+
+    private bool DrawCompactFontPicker(
+        int slot, ref string currentPath, ref string searchBuf,
+        float comboWidth, float browseBtnW, float fontSize, string tooltip)
+    {
+        bool changed = false;
+        string cur = currentPath ?? string.Empty;
+        string preview = string.IsNullOrWhiteSpace(cur)
+            ? "(未选择)"
+            : (_fonts.FirstOrDefault(f => f.FilePath.Equals(cur, StringComparison.OrdinalIgnoreCase))?.DisplayName
+               ?? Path.GetFileName(cur));
+
+        ImGui.SetNextItemWidth(comboWidth);
+        if (ImGui.BeginCombo($"##font_{slot}", preview))
+        {
+            ImGui.SetNextItemWidth(Math.Max(fontSize * 13f, comboWidth - 8f));
+            ImGui.InputText($"##search_{slot}", ref searchBuf, 128);
+            ImGui.Separator();
+
+            string q = searchBuf.Trim();
+            foreach (var f in _fonts)
+            {
+                if (q.Length > 0 && !f.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                bool selected = f.FilePath.Equals(cur, StringComparison.OrdinalIgnoreCase);
+                if (ImGui.Selectable(f.DisplayName, selected))
+                {
+                    currentPath = f.FilePath;
+                    changed = true;
+                }
+                if (selected) ImGui.SetItemDefaultFocus();
+            }
+            ImGui.EndCombo();
+        }
+        DrawTooltip(tooltip);
+
+        ImGui.SameLine(0f, 4f);
+        if (ImGui.Button($"浏览…##browse_{slot}", new Vector2(browseBtnW, 0f)))
+            OpenFontFileDialog(slot, cur);
+        DrawTooltip("从电脑任意文件夹选择本地字体文件（.ttf / .otf / .ttc）。");
+
+        return changed;
+    }
+
     private void StartSmartBuild(bool forceFull, BuildPlan plan)
     {
-        if (!plan.MsdfExeFound)
+        if (plan.HasMissingTool)
         {
             SetNotice("未找到 msdf-atlas-gen.exe，请先指定工具路径。", true);
             return;
         }
         if (plan.HasMissingFiles)
         {
-            SetNotice("所选字体文件不存在，请重新选择后再生成。", true);
+            SetNotice("所选字体文件不存在，请重新选择或切换为「保留原版」。", true);
             return;
         }
 
+        _cfg.Sanitize();
         SaveConfig(_cfg);
+        var buildCfg = _cfg.Clone();
+        string reqStdSig = buildCfg.ComputeStdFontsSignature();
+        string reqShdSig = buildCfg.ComputeShaderSignature();
+
         var ct = ResetBuildCts();
         bool skipChn = !forceFull && plan.UseFastBuild;
-        bool shouldCalibrate = (!skipChn) && !_cfg.ManualTypographyOverride && (forceFull || plan.MainDirty);
+        bool shouldCalibrate = !skipChn && buildCfg.ReplaceLatin && !buildCfg.ManualTypographyOverride && (forceFull || plan.ChnDirty);
 
         _ = Task.Run(async () =>
         {
+            bool calSucceeded = false;
+            string calWarn = string.Empty;
             if (shouldCalibrate)
             {
-                var (calOk, calMsg) = await _builder!.CalibrateOpticalAlignmentAsync(_cfg, ct);
-                if (!calOk)
+                var (calOk, calMsg) = await _builder!.CalibrateOpticalAlignmentAsync(buildCfg, ct);
+                if (ct.IsCancellationRequested)
                 {
-                    SetNotice(calMsg, true);
+                    await DService.Instance().Framework.RunOnFrameworkThread(() => SetNotice("已取消构建", true));
                     return;
                 }
-                SaveConfig(_cfg);
+                if (calOk)
+                {
+                    calSucceeded = true;
+                }
+                else
+                {
+                    calWarn = calMsg;
+                    DLog.Warning($"[MtsdfVectorFont] Auto-calibrate skipped (continuing build with defaults): {calMsg}");
+                }
             }
 
-            var (ok, msg) = await _builder!.BuildAndDeployAsync(_cfg, autoRegisterPenumbra: true, skipChnAxis: skipChn, ct);
-            if (ok)
+            string effectiveChnSig = buildCfg.ComputeChnAxisSignature();
+            var (ok, builtChn, msg) = await _builder!.BuildAndDeployAsync(buildCfg, autoRegisterPenumbra: true, skipChnAxis: skipChn, ct);
+
+            await DService.Instance().Framework.RunOnFrameworkThread(() =>
             {
-                _cfg.MarkBuilt(builtMain: !skipChn, builtCombat: true, exportedShaders: _cfg.IncludeShcdInMod);
-                SaveConfig(_cfg);
-                _mainModExistsCache = true;
-                _mainModCheckSw.Restart();
-            }
+                if (calSucceeded && !_cfg.ManualTypographyOverride)
+                {
+                    _cfg.LatinSize      = buildCfg.LatinSize;
+                    _cfg.LatinYOffset   = buildCfg.LatinYOffset;
+                    _cfg.BracketYOffset = buildCfg.BracketYOffset;
+                    _cfg.ColonYOffset   = buildCfg.ColonYOffset;
+                    _cfg.VanillaLeftPad = buildCfg.VanillaLeftPad;
+                }
 
-            var updatedConflicts = await DService.Instance().Framework.RunOnFrameworkThread(() =>
-                PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName, _cfg.CombatModFolderName, _cfg.BuildStandaloneCombatMod));
-            if (updatedConflicts != null) _conflicts = updatedConflicts;
-            SetNotice(msg, !ok);
+                if (ok)
+                {
+                    if (builtChn)
+                        _cfg.LastBuiltChnAxisSignature = effectiveChnSig;
+                    _cfg.LastBuiltStdFontsSignature = reqStdSig;
+                    if (buildCfg.IncludeShcdInMod)
+                        _cfg.LastExportedShaderSignature = reqShdSig;
+                    _cfg.Sanitize();
+                    SaveConfig(_cfg);
+                    RefreshModAndToolStatus(force: true);
+                }
+
+                _conflicts = PenumbraBridge.ScanFontConflicts(_cfg.ModFolderName);
+                string finalNotice = ok && !string.IsNullOrEmpty(calWarn) ? $"{msg}\n（提示：{calWarn}）" : msg;
+                SetNotice(finalNotice, !ok);
+            });
         });
     }
 
@@ -590,16 +921,17 @@ public sealed partial class MtsdfVectorFont
         if (ImGui.Button("恢复默认"))
         {
             _cfg.EdgeThreshold = 0.492f;
-            _cfg.OutlinePx = 1.35f;
-            _cfg.OledContrast = 0.26f;
-            _cfg.SmallBoost = 0.65f;
+            _cfg.OutlinePx     = 1.35f;
+            _cfg.OledContrast  = 0.26f;
+            _cfg.SmallBoost    = 0.65f;
             MarkShaderDirty();
         }
         DrawTooltip("重置全部实时渲染参数到推荐默认值。");
 
         ImGui.Spacing();
 
-        ImGui.SetNextItemWidth(240);
+        float sliderW = ImGui.GetFontSize() * 14f;
+        ImGui.SetNextItemWidth(sliderW);
         float weightStep = (0.500f - _cfg.EdgeThreshold) * 1000f;
         if (ImGui.SliderFloat("笔画粗细", ref weightStep, -60f, 80f, "%+.0f"))
         {
@@ -608,7 +940,7 @@ public sealed partial class MtsdfVectorFont
         }
         DrawTooltip("调整字体笔画粗细，向右拖动加粗，向左拖动变细。");
 
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(sliderW);
         float outPx = _cfg.OutlinePx;
         if (ImGui.SliderFloat("描边厚度", ref outPx, 0.00f, 3.00f, "%.2f px"))
         {
@@ -617,7 +949,7 @@ public sealed partial class MtsdfVectorFont
         }
         DrawTooltip("调整文字外描边、柔和光晕与同图集界面图标的描边厚度（0.00 可关闭描边）。");
 
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(sliderW);
         float contrastPct = _cfg.OledContrast * 100f;
         if (ImGui.SliderFloat("明暗对比", ref contrastPct, 0f, 55f, "%.0f%%"))
         {
@@ -626,7 +958,7 @@ public sealed partial class MtsdfVectorFont
         }
         DrawTooltip("按前景色明暗双向补偿对比度：浅字提亮防发虚，深字收紧防粘连。");
 
-        ImGui.SetNextItemWidth(240);
+        ImGui.SetNextItemWidth(sliderW);
         float smallPct = _cfg.SmallBoost * 100f;
         if (ImGui.SliderFloat("小字清晰度", ref smallPct, 0f, 100f, "%.0f%%"))
         {
@@ -702,23 +1034,7 @@ public sealed partial class MtsdfVectorFont
             SaveConfig(_cfg);
             DService.Instance().Framework.RunOnFrameworkThread(RefreshHotbarKeybindCaches);
         }
-        DrawTooltip("使快捷栏字母、组合键与数字保持统一的矢量字体风格，切换立即生效。");
-
-        bool canIsolate = _cfg.BuildStandaloneCombatMod;
-        if (!canIsolate) ImGui.BeginDisabled();
-        bool isolateCombat = _cfg.IsolateCombatNumbersToFlyText;
-        if (ImGui.Checkbox("战斗字体仅用于伤害飘字", ref isolateCombat))
-        {
-            _cfg.IsolateCombatNumbersToFlyText = isolateCombat;
-            if (isolateCombat) { _selectFontHook?.Enable(); _createFlyTextHook?.Enable(); }
-            else { _selectFontHook?.Disable(); _createFlyTextHook?.Disable(); _inFlyTextDepth = 0; }
-            SetFlyTextLifecycleListeners(isolateCombat);
-            SaveConfig(_cfg);
-        }
-        if (!canIsolate) ImGui.EndDisabled();
-        DrawTooltip(canIsolate
-            ? "将独立战斗数字字体限定于伤害飘字，成就、角色面板等其余界面保持原版数字。"
-            : "需先在「字库工坊」中开启「独立战斗伤害数字」才能使用此功能。");
+        DrawTooltip("使快捷栏字母、组合键与数字保持统一的字体风格，切换立即生效。");
     }
 
     private void DrawPresetButton(string label, float edge, float outline, float contrast, float small, string tooltip)
@@ -742,54 +1058,23 @@ public sealed partial class MtsdfVectorFont
         DrawTooltip(tooltip);
     }
 
-    private bool DrawFontPickerRow(
-        string label, int slot, ref string currentPath, ref string searchBuf,
-        float comboWidth, bool isMissing, Vector4 red, string tooltip)
+    private static int BeginModeToggleButton(bool active)
     {
-        bool changed = false;
-        string cur = currentPath;
-        string preview = string.IsNullOrWhiteSpace(cur)
-            ? "(未选择)"
-            : (_fonts.FirstOrDefault(f => f.FilePath.Equals(cur, StringComparison.OrdinalIgnoreCase))?.DisplayName
-               ?? Path.GetFileName(cur));
-
-        ImGui.SetNextItemWidth(comboWidth);
-        if (ImGui.BeginCombo($"##font_{slot}", preview))
+        if (active)
         {
-            ImGui.SetNextItemWidth(Math.Max(220f, comboWidth - 20f));
-            ImGui.InputText($"##search_{slot}", ref searchBuf, 128);
-            ImGui.Separator();
-
-            string q = searchBuf.Trim();
-            foreach (var f in _fonts)
-            {
-                if (q.Length > 0 && !f.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                bool selected = f.FilePath.Equals(cur, StringComparison.OrdinalIgnoreCase);
-                if (ImGui.Selectable(f.DisplayName, selected))
-                {
-                    currentPath = f.FilePath;
-                    changed = true;
-                }
-                if (selected) ImGui.SetItemDefaultFocus();
-            }
-            ImGui.EndCombo();
+            ImGui.PushStyleColor(ImGuiCol.Button,        new Vector4(0.18f, 0.50f, 0.82f, 1.00f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.24f, 0.58f, 0.90f, 1.00f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive,  new Vector4(0.14f, 0.42f, 0.70f, 1.00f));
+            ImGui.PushStyleColor(ImGuiCol.Text,          new Vector4(1.00f, 1.00f, 1.00f, 1.00f));
         }
-        DrawTooltip(tooltip);
-
-        ImGui.SameLine();
-        if (ImGui.Button($"浏览…##browse_{slot}"))
-            OpenFontFileDialog(slot, cur);
-        DrawTooltip("从电脑任意文件夹选择本地字体文件（.ttf / .otf / .ttc）。");
-
-        ImGui.SameLine();
-        ImGui.TextUnformatted(label);
-        DrawTooltip(tooltip);
-
-        if (isMissing)
-            ImGui.TextColored(red, $"  未找到{label}文件，请重新选择或点击「浏览…」。");
-
-        return changed;
+        else
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button,        new Vector4(0.20f, 0.23f, 0.28f, 0.55f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.28f, 0.32f, 0.38f, 0.80f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive,  new Vector4(0.16f, 0.19f, 0.24f, 0.85f));
+            ImGui.PushStyleColor(ImGuiCol.Text,          new Vector4(0.72f, 0.76f, 0.82f, 0.90f));
+        }
+        return 4;
     }
 
     private static int BeginAccentButton(bool highlighted)
@@ -798,7 +1083,8 @@ public sealed partial class MtsdfVectorFont
         ImGui.PushStyleColor(ImGuiCol.Button,        new Vector4(0.18f, 0.50f, 0.80f, 1.00f));
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.24f, 0.58f, 0.90f, 1.00f));
         ImGui.PushStyleColor(ImGuiCol.ButtonActive,  new Vector4(0.14f, 0.42f, 0.70f, 1.00f));
-        return 3;
+        ImGui.PushStyleColor(ImGuiCol.Text,          new Vector4(1.00f, 1.00f, 1.00f, 1.00f));
+        return 4;
     }
 
     private static void EndAccentButton(int pushed)
@@ -810,7 +1096,7 @@ public sealed partial class MtsdfVectorFont
     {
         if (!ImGui.IsItemHovered()) return;
         ImGui.BeginTooltip();
-        ImGui.PushTextWrapPos(340f);
+        ImGui.PushTextWrapPos(ImGui.GetFontSize() * 21f);
         ImGui.TextUnformatted(text);
         ImGui.PopTextWrapPos();
         ImGui.EndTooltip();

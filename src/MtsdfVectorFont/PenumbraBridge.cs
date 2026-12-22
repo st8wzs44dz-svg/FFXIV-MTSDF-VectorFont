@@ -161,11 +161,42 @@ internal static class PenumbraBridge
         }
     }
 
+    /// <summary>Disable a legacy or unused mod in target &amp; default collections if currently present.</summary>
+    public static void DisableModIfPresent(string modFolderName)
+    {
+        if (string.IsNullOrWhiteSpace(modFolderName)) return;
+        try
+        {
+            var pi = DService.Instance().PI;
+            var setMod = pi.GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
+
+            var target = GetTargetCollection();
+            if (target.HasValue)
+            {
+                int rc = setMod.InvokeFunc(target.Value.Id, modFolderName, string.Empty, false);
+                if (rc == 0)
+                    DService.Instance().Log.Information($"[MtsdfVectorFont] 已自动停用旧版 Mod [{modFolderName}] ({target.Value.Name})");
+            }
+
+            var shaderCol = GetShaderCollection();
+            if (shaderCol.HasValue && (!target.HasValue || shaderCol.Value.Id != target.Value.Id))
+            {
+                int rc = setMod.InvokeFunc(shaderCol.Value.Id, modFolderName, string.Empty, false);
+                if (rc == 0)
+                    DService.Instance().Log.Information($"[MtsdfVectorFont] 已自动停用旧版 Mod [{modFolderName}] ({shaderCol.Value.Name})");
+            }
+        }
+        catch (Exception ex)
+        {
+            DLog.Warning($"[MtsdfVectorFont] DisableModIfPresent({modFolderName}) skipped: {ex.Message}");
+        }
+    }
+
     /// <summary>Scan Penumbra ModDirectory for other mods that modify font FDT/TEX paths.</summary>
-    public static List<FontConflictInfo> ScanFontConflicts(
-        string selfModFolder, string? allowedCombatModFolder = null, bool includeCombatPatterns = true)
+    public static List<FontConflictInfo> ScanFontConflicts(string selfModFolder)
     {
         var result = new List<FontConflictInfo>();
+        if (string.IsNullOrWhiteSpace(selfModFolder)) return result;
         try
         {
             string? modRoot = GetModDirectory();
@@ -178,35 +209,40 @@ internal static class PenumbraBridge
             if (!File.Exists(colFile)) return result;
 
             using var colDoc = JsonDocument.Parse(File.ReadAllText(colFile));
-            if (!colDoc.RootElement.TryGetProperty("Settings", out var settings)) return result;
+            if (!colDoc.RootElement.TryGetProperty("Settings", out var settings) || settings.ValueKind != JsonValueKind.Object)
+                return result;
 
             foreach (var prop in settings.EnumerateObject())
             {
                 string dirName = prop.Name;
                 if (dirName.Equals(selfModFolder, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!string.IsNullOrWhiteSpace(allowedCombatModFolder) &&
-                    dirName.Equals(allowedCombatModFolder, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!prop.Value.TryGetProperty("Enabled", out var en) || !en.GetBoolean()) continue;
-                int prio = prop.Value.TryGetProperty("Priority", out var pr) ? pr.GetInt32() : 0;
+                if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                if (!prop.Value.TryGetProperty("Enabled", out var en) || en.ValueKind != JsonValueKind.True) continue;
+                int prio = prop.Value.TryGetProperty("Priority", out var pr) && pr.TryGetInt32(out int pVal) ? pVal : 0;
 
                 string metaPath = Path.Combine(modRoot, dirName, "meta.json");
                 if (!File.Exists(metaPath)) continue;
+
+                string rawJson;
+                try { rawJson = File.ReadAllText(metaPath); }
+                catch { continue; }
 
                 string displayName = dirName;
                 bool hasConflict = false;
                 try
                 {
-                    using var md = JsonDocument.Parse(File.ReadAllText(metaPath));
-                    if (md.RootElement.TryGetProperty("Name", out var nm) && !string.IsNullOrWhiteSpace(nm.GetString()))
+                    using var md = JsonDocument.Parse(rawJson);
+                    if (md.RootElement.TryGetProperty("Name", out var nm) && nm.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nm.GetString()))
                         displayName = nm.GetString()!;
 
                     if (md.RootElement.TryGetProperty("DefaultData", out var dd) &&
+                        dd.ValueKind == JsonValueKind.Object &&
                         dd.TryGetProperty("Files", out var files) &&
                         files.ValueKind == JsonValueKind.Object)
                     {
                         foreach (var f in files.EnumerateObject())
                         {
-                            if (IsFontConflictPath(f.Name, includeCombatPatterns))
+                            if (IsFontConflictPath(f.Name))
                             {
                                 hasConflict = true;
                                 break;
@@ -215,12 +251,12 @@ internal static class PenumbraBridge
                     }
                     else
                     {
-                        hasConflict = IsFontConflictPath(md.RootElement.GetRawText(), includeCombatPatterns);
+                        hasConflict = IsFontConflictPath(rawJson);
                     }
                 }
                 catch
                 {
-                    hasConflict = IsFontConflictPath(File.ReadAllText(metaPath), includeCombatPatterns);
+                    hasConflict = IsFontConflictPath(rawJson);
                 }
 
                 if (hasConflict)
@@ -234,19 +270,17 @@ internal static class PenumbraBridge
         return result;
     }
 
-    private static bool IsFontConflictPath(string s, bool includeCombatPatterns)
+    private static bool IsFontConflictPath(string s)
     {
-        if (s.Contains("chnaxis_", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("font_chn_", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("font1.tex", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("miedingermid_", StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (includeCombatPatterns && (
-            s.Contains("jupiter_45", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("jupiter_16", StringComparison.OrdinalIgnoreCase) ||
-            s.Contains("font2.tex", StringComparison.OrdinalIgnoreCase)))
-            return true;
-        return false;
+        return s.Contains("chnaxis_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("axis_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("font_chn_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("miedingermid_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("meidinger_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("trumpgothic_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("jupiter_", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("common/font/font", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains(@"common\font\font", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool DisableConflictingMods(IEnumerable<FontConflictInfo> conflicts)
@@ -255,9 +289,15 @@ internal static class PenumbraBridge
         {
             var target = GetTargetCollection();
             if (target == null) return false;
+            var shaderCol = GetShaderCollection();
             var setMod = DService.Instance().PI.GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
             foreach (var c in conflicts)
+            {
+                if (string.IsNullOrWhiteSpace(c.ModDir)) continue;
                 setMod.InvokeFunc(target.Value.Id, c.ModDir, string.Empty, false);
+                if (shaderCol.HasValue && shaderCol.Value.Id != target.Value.Id)
+                    setMod.InvokeFunc(shaderCol.Value.Id, c.ModDir, string.Empty, false);
+            }
             return true;
         }
         catch (Exception ex)

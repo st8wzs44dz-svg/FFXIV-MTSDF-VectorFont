@@ -32,53 +32,63 @@ internal static class OpenTypeTypography
 
     private static SfntFont? LoadFont(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
-        byte[] d = File.ReadAllBytes(path);
-        if (d.Length < 12) return null;
-
-        int sfntOff = 0;
-        if (d[0] == 't' && d[1] == 't' && d[2] == 'c' && d[3] == 'f')
+        try
         {
-            if (d.Length < 16 || ReadU32(d, 8) == 0) return null;
-            sfntOff = (int)ReadU32(d, 12);
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+            byte[] d = File.ReadAllBytes(path);
+            if (d.Length < 12) return null;
+
+            int sfntOff = 0;
+            if (d[0] == 't' && d[1] == 't' && d[2] == 'c' && d[3] == 'f')
+            {
+                if (d.Length < 16 || ReadU32(d, 8) == 0) return null;
+                uint rawOff = ReadU32(d, 12);
+                if (rawOff > (uint)(d.Length - 12)) return null;
+                sfntOff = (int)rawOff;
+            }
+            if (sfntOff < 0 || sfntOff + 12 > d.Length) return null;
+
+            ushort numTables = ReadU16(d, sfntOff + 4);
+            if ((long)sfntOff + 12 + (long)numTables * 16 > d.Length) return null;
+
+            var tables = new Dictionary<string, (int Off, int Len)>(numTables, StringComparer.Ordinal);
+            for (int i = 0; i < numTables; i++)
+            {
+                int r = sfntOff + 12 + i * 16;
+                string tag = Encoding.ASCII.GetString(d, r, 4);
+                uint uOff = ReadU32(d, r + 8);
+                uint uLen = ReadU32(d, r + 12);
+                if ((ulong)uOff + uLen <= (ulong)d.Length)
+                    tables[tag] = ((int)uOff, (int)uLen);
+            }
+            if (!tables.TryGetValue("head", out var head) || head.Len < 20) return null;
+            ushort upem = ReadU16(d, head.Off + 18);
+            if (upem == 0) return null;
+
+            var sfnt = new SfntFont { Data = d, Tables = tables, UnitsPerEm = upem };
+            if (tables.TryGetValue("cmap", out var cmap))
+                sfnt.CpToGid = ParseCmap(d, cmap.Off);
+            return sfnt;
         }
-        if (sfntOff + 12 > d.Length) return null;
-
-        ushort numTables = ReadU16(d, sfntOff + 4);
-        if (sfntOff + 12 + numTables * 16 > d.Length) return null;
-
-        var tables = new Dictionary<string, (int Off, int Len)>(numTables, StringComparer.Ordinal);
-        for (int i = 0; i < numTables; i++)
+        catch
         {
-            int r = sfntOff + 12 + i * 16;
-            string tag = Encoding.ASCII.GetString(d, r, 4);
-            int off = (int)ReadU32(d, r + 8);
-            int len = (int)ReadU32(d, r + 12);
-            if (off >= 0 && off + len <= d.Length)
-                tables[tag] = (off, len);
+            return null;
         }
-        if (!tables.TryGetValue("head", out var head) || head.Len < 20) return null;
-        ushort upem = ReadU16(d, head.Off + 18);
-        if (upem == 0) return null;
-
-        var sfnt = new SfntFont { Data = d, Tables = tables, UnitsPerEm = upem };
-        if (tables.TryGetValue("cmap", out var cmap))
-            sfnt.CpToGid = ParseCmap(d, cmap.Off);
-        return sfnt;
     }
 
     private static Dictionary<int, ushort> ParseCmap(byte[] d, int cmapOff)
     {
         var map = new Dictionary<int, ushort>();
-        if (cmapOff + 4 > d.Length) return map;
+        if (cmapOff < 0 || cmapOff + 4 > d.Length) return map;
         ushort nSub = ReadU16(d, cmapOff + 2);
         int fmt12Off = -1, fmt4Off = -1;
         for (int i = 0; i < nSub; i++)
         {
             int r = cmapOff + 4 + i * 8;
             if (r + 8 > d.Length) break;
-            int subOff = cmapOff + (int)ReadU32(d, r + 4);
-            if (subOff + 2 > d.Length) continue;
+            uint subRel = ReadU32(d, r + 4);
+            if ((ulong)cmapOff + subRel + 2 > (ulong)d.Length) continue;
+            int subOff = cmapOff + (int)subRel;
             ushort fmt = ReadU16(d, subOff);
             if (fmt == 12 && fmt12Off < 0) fmt12Off = subOff;
             else if (fmt == 4 && fmt4Off < 0) fmt4Off = subOff;
@@ -89,10 +99,12 @@ internal static class OpenTypeTypography
             uint ng = ReadU32(d, fmt12Off + 12);
             for (uint i = 0; i < ng; i++)
             {
-                int r = fmt12Off + 16 + (int)i * 12;
-                if (r + 12 > d.Length) break;
+                ulong ru = (ulong)fmt12Off + 16 + (ulong)i * 12;
+                if (ru + 12 > (ulong)d.Length) break;
+                int r = (int)ru;
                 uint sc = ReadU32(d, r), ec = ReadU32(d, r + 4), sg = ReadU32(d, r + 8);
                 uint end = Math.Min(ec, 0x10FFFFu);
+                if (sc > end || end - sc > 0x20000u) continue;
                 for (uint cp = sc; cp <= end; cp++)
                 {
                     uint gidVal = sg + (cp - sc);
@@ -142,8 +154,10 @@ internal static class OpenTypeTypography
     /// </summary>
     public static double OptimizeAdvanceSize(string fontPath, double targetEm, double cjkSize)
     {
+        if (!double.IsFinite(cjkSize) || cjkSize <= 0) cjkSize = 48.0;
+        if (!double.IsFinite(targetEm) || targetEm <= 0) targetEm = cjkSize;
         var font = LoadFont(fontPath);
-        if (font == null || !font.Tables.TryGetValue("hhea", out var hhea) || !font.Tables.TryGetValue("hmtx", out var hmtx))
+        if (font == null || !font.Tables.TryGetValue("hhea", out var hhea) || hhea.Len < 36 || !font.Tables.TryGetValue("hmtx", out var hmtx))
             return Math.Round(targetEm, 1);
 
         int numHmtx = ReadU16(font.Data, hhea.Off + 34);
