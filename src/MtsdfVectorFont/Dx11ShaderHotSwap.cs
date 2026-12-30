@@ -5,12 +5,13 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.System.Resource;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
 using FfxivMtsdfShared;
-using OmenTools;
 using OmenTools.Dalamud;
+using OmenTools.Extensions;
 using TerraFX.Interop.DirectX;
 
 namespace DailyRoutines.ModulesLocal;
@@ -112,7 +113,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                             if (seenKernel.Contains(shPtr)) continue;
 
                             if (TryAddSlot(handle, shPtr, fn, match.Value, seenKernel))
-                                DService.Instance().Log.Information($"[MtsdfVectorFont] Attached {(match.Value.IsVs ? "VS" : "PS")} {match.Value.FileName}: hash=0x{hashKey:X8}");
+                                IPluginLog.Instance().Information($"[MtsdfVectorFont] Attached {(match.Value.IsVs ? "VS" : "PS")} {match.Value.FileName}: hash=0x{hashKey:X8}");
                         }
                     }
                 }
@@ -135,7 +136,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
 
                             if (TryAddSlot(handle, shPtr, candidatePath, t, seenKernel))
                             {
-                                DService.Instance().Log.Information($"[MtsdfVectorFont] Attached {(t.IsVs ? "VS" : "PS")} via FindResourceHandle({candidatePath})");
+                                IPluginLog.Instance().Information($"[MtsdfVectorFont] Attached {(t.IsVs ? "VS" : "PS")} via FindResourceHandle({candidatePath})");
                                 break;
                             }
                         }
@@ -277,7 +278,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
                 int vsCnt = _slots.Count(s => s.IsVs);
                 IsActive = true;
                 LastStatus = $"实时渲染运行中 ({psCnt}/5 PS · {vsCnt}/5 VS)";
-                DService.Instance().Log.Information(
+                IPluginLog.Instance().Information(
                     $"[MtsdfVectorFont] Applied shaders ({psCnt}/5 PS, {vsCnt}/5 VS): edge={cfg.EdgeThreshold:F3} outline={cfg.OutlinePx:F2}px contrast={cfg.OledContrast:F2} small={cfg.SmallBoost:F2}");
                 if (!_slots.Any(s => !s.IsVs && s.EntryPoint == "PS_FontEdge"))
                     DLog.Warning("[MtsdfVectorFont] FontEdgePS slot missing from attached shader list!");
@@ -350,7 +351,7 @@ internal sealed unsafe class Dx11ShaderHotSwap : IDisposable
         byte[] vsHlslBytes = Encoding.UTF8.GetBytes(MtsdfShaderCode.GenerateVsHlslSource());
         var compiled = new Dictionary<string, byte[]>();
 
-        var dataMgr = DService.Instance().Data;
+        var dataMgr = IDataManager.Instance();
         foreach (var (pascalPath, lowerPath, entry, fileName, isVs) in MtsdfShaderCode.Targets)
         {
             if (isVs && !cfg.SubpixelFontVertexPositioning) continue;

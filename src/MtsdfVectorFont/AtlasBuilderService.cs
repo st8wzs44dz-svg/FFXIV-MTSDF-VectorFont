@@ -10,9 +10,11 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
 using FfxivMtsdfShared;
-using OmenTools;
 using OmenTools.Dalamud;
+using OmenTools.Extensions;
 
 namespace DailyRoutines.ModulesLocal;
 
@@ -64,11 +66,25 @@ internal sealed class AtlasBuilderService
             catch { searched.Add(raw); }
         }
 
-        // Tier 2: Read DailyRoutines.json ModuleLocal entries (finds the exact folder where MtsdfVectorFont.dll sits!)
+        // Tier 2: Read DailyRoutines PluginConfig.json (2.3.4+) / legacy DailyRoutines.json ModuleLocal entries
+        // (finds the exact folder where MtsdfVectorFont.dll sits!)
         var drJsonPaths = new List<string>();
         string? cfgRoot = PenumbraBridge.GetPluginConfigsDir();
-        if (cfgRoot != null) drJsonPaths.Add(Path.Combine(cfgRoot, "DailyRoutines.json"));
+        if (cfgRoot != null)
+        {
+            drJsonPaths.Add(Path.Combine(cfgRoot, "DailyRoutines", "PluginConfig.json"));
+            drJsonPaths.Add(Path.Combine(cfgRoot, "DailyRoutines.json"));
+        }
+        try
+        {
+            string piCfgDir = IDalamudPluginInterface.Instance().GetPluginConfigDirectory();
+            if (!string.IsNullOrWhiteSpace(piCfgDir))
+                drJsonPaths.Add(Path.Combine(piCfgDir, "PluginConfig.json"));
+        }
+        catch { }
         string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        drJsonPaths.Add(Path.Combine(appData, "XIVLauncherCN", "pluginConfigs", "DailyRoutines", "PluginConfig.json"));
+        drJsonPaths.Add(Path.Combine(appData, "XIVLauncher",   "pluginConfigs", "DailyRoutines", "PluginConfig.json"));
         drJsonPaths.Add(Path.Combine(appData, "XIVLauncherCN", "pluginConfigs", "DailyRoutines.json"));
         drJsonPaths.Add(Path.Combine(appData, "XIVLauncher",   "pluginConfigs", "DailyRoutines.json"));
 
@@ -87,8 +103,15 @@ internal sealed class AtlasBuilderService
 
                 foreach (var entry in items.EnumerateArray())
                 {
-                    string? itemPath = entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("Item1", out var i1)
-                        ? i1.GetString() : (entry.ValueKind == JsonValueKind.String ? entry.GetString() : null);
+                    string? itemPath = entry.ValueKind switch
+                    {
+                        JsonValueKind.Object when entry.TryGetProperty("Item1", out var i1) => i1.GetString(),
+                        JsonValueKind.Object when entry.TryGetProperty("Path", out var p1)  => p1.GetString(),
+                        JsonValueKind.Object when entry.TryGetProperty("path", out var p2)  => p2.GetString(),
+                        JsonValueKind.String => entry.GetString(),
+                        JsonValueKind.Array when entry.GetArrayLength() > 0 && entry[0].ValueKind == JsonValueKind.String => entry[0].GetString(),
+                        _ => null
+                    };
                     if (string.IsNullOrWhiteSpace(itemPath)) continue;
                     string? dir = Directory.Exists(itemPath) ? itemPath : Path.GetDirectoryName(itemPath);
                     if (string.IsNullOrWhiteSpace(dir)) continue;
@@ -108,7 +131,7 @@ internal sealed class AtlasBuilderService
 
         // Tier 3: Module / Plugin config directories & DailyRoutines ModulesLocal folder
         AddDir(moduleConfigDir);
-        try { AddDir(DService.Instance().PI.GetPluginConfigDirectory()); } catch { }
+        try { AddDir(IDalamudPluginInterface.Instance().GetPluginConfigDirectory()); } catch { }
         if (cfgRoot != null)
         {
             AddDir(Path.Combine(cfgRoot, "DailyRoutines", "ModulesLocal"));
@@ -321,7 +344,7 @@ internal sealed class AtlasBuilderService
         double fallbackCtr = -19.5 * fallbackScale;
         try
         {
-            var dataMgr = DService.Instance().Data;
+            var dataMgr = IDataManager.Instance();
             var fdtFile = dataMgr.GetFile("common/font/chnaxis_360.fdt");
             if (fdtFile == null || fdtFile.Data.Length < 64) return (fallbackH, fallbackCtr);
 
@@ -435,7 +458,7 @@ internal sealed class AtlasBuilderService
 
         try
         {
-            var dataMgr = DService.Instance().Data;
+            var dataMgr = IDataManager.Instance();
             var origChnFdtFile = dataMgr.GetFile("common/font/chnaxis_360.fdt");
             bool isChn = origChnFdtFile != null;
             byte[]? origChnFdt = origChnFdtFile?.Data ?? dataMgr.GetFile("common/font/axis_36.fdt")?.Data;
@@ -556,7 +579,7 @@ internal sealed class AtlasBuilderService
                     Name        = "FFXIV 4K MTSDF Vector Font (Unified Engine)",
                     Author      = "MtsdfVectorFont DR Module + msdf-atlas-gen",
                     Description = $"Unified 4K GPU MTSDF (CJK={DescribeFont(cfg.ReplaceCjk, cfg.CjkFontPath)}, Latin={DescribeFont(cfg.ReplaceLatin, cfg.LatinFontPath)}, Hotbar={DescribeFont(cfg.ReplaceHotbarMiedingerMid, cfg.HotbarFontPath)}, CD={DescribeFont(cfg.ReplaceCooldownTrumpGothic, cfg.CooldownFontPath)}, Currency={DescribeFont(cfg.ReplaceCurrencyMeidinger, cfg.CurrencyFontPath)}, Combat={DescribeFont(cfg.ReplaceCombatJupiter, cfg.CombatFontPath)}), Chn={chnPagesCnt} pages, Std={stdPagesCnt} pages.",
-                    Version     = "3.1.0",
+                    Version     = "3.1.1",
                     ModTags     = new[] { "Ui", "Font", "MTSDF", "4K" },
                     DefaultData = new { Files = modFiles }
                 };
@@ -571,7 +594,7 @@ internal sealed class AtlasBuilderService
                 if (autoRegisterPenumbra)
                 {
                     StatusText = "正在自动注册并启用至 Penumbra...";
-                    string? extraNotice = await DService.Instance().Framework.RunOnFrameworkThread(() =>
+                    string? extraNotice = await IFramework.Instance().RunOnFrameworkThread(() =>
                     {
                         var (_, ipcMsg) = PenumbraBridge.RegisterAndEnableMod(cfg.ModFolderName, 50, syncDefaultCollection: cfg.IncludeShcdInMod);
                         if (!string.IsNullOrWhiteSpace(cfg.CombatModFolderName) &&

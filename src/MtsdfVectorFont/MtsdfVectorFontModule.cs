@@ -12,8 +12,8 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using FfxivMtsdfShared;
-using OmenTools;
 using OmenTools.Dalamud;
+using OmenTools.Extensions;
 
 namespace DailyRoutines.ModulesLocal;
 
@@ -82,7 +82,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
     {
         try
         {
-            _cfg = LoadConfig<MtsdfConfig>() ?? new MtsdfConfig();
+            _cfg = LoadConfig<MtsdfConfig>(() => new MtsdfConfig()) ?? new MtsdfConfig();
         }
         catch (Exception ex)
         {
@@ -100,10 +100,10 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         InitHotbarMiedingerHook();
         InitNamePlateLiveDrawHook();
 
-        DService.Instance().Framework.Update += OnFrameworkUpdate;
+        IFramework.Instance().Update += OnFrameworkUpdate;
 
         // Apply live DX11 MTSDF shaders & refresh hotbar caches immediately on framework thread!
-        DService.Instance().Framework.RunOnFrameworkThread(() =>
+        IFramework.Instance().RunOnFrameworkThread(() =>
         {
             if (_bakePlateDrawHook == null)
                 InitNamePlateLiveDrawHook();
@@ -113,7 +113,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
                 RefreshHotbarKeybindCaches();
         });
 
-        DService.Instance().Log.Information("[MtsdfVectorFont] 模块 v3.1.0 已初始化（统一单 Mod 模式，已移除 FlyText/FontGroup 隔离挂钩）");
+        IPluginLog.Instance().Information("[MtsdfVectorFont] 模块 v3.1.1 已初始化（统一单 Mod 模式，已移除 FlyText/FontGroup 隔离挂钩）");
     }
 
     private void MigrateConfigIfNeeded()
@@ -169,7 +169,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         }
         _buildCts = null;
 
-        DService.Instance().Framework.Update -= OnFrameworkUpdate;
+        IFramework.Instance().Update -= OnFrameworkUpdate;
 
         _fallbackCheckHook?.Disable();
         _fallbackCheckHook?.Dispose();
@@ -189,7 +189,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
         _shader = null;
 
         InvalidateNamePlateBakeCache();
-        DService.Instance().Log.Information("[MtsdfVectorFont] 模块已卸载，已恢复原版字体着色器");
+        IPluginLog.Instance().Information("[MtsdfVectorFont] 模块已卸载，已恢复原版字体着色器");
     }
 
     private static unsafe bool IsFontReady(nint fontPtr)
@@ -254,13 +254,13 @@ public sealed partial class MtsdfVectorFont : ModuleBase
     {
         try
         {
-            var sig = DService.Instance().SigScanner;
+            var sig = ISigScanner.Instance();
             if (sig.TryScanText(SIG_FONT_FIND_GLYPH, out nint findAddr))
                 _findGlyph = Marshal.GetDelegateForFunctionPointer<FindGlyphDelegate>(findAddr);
 
             if (sig.TryScanText(SIG_CN_FONT_FALLBACK_CHECK, out nint checkAddr))
             {
-                _fallbackCheckHook = DService.Instance().Hook.HookFromAddress<CheckFallbackCharDelegate>(checkAddr, CheckFallbackCharDetour);
+                _fallbackCheckHook = IGameInteropProvider.Instance().HookFromAddress<CheckFallbackCharDelegate>(checkAddr, CheckFallbackCharDetour);
                 if (_cfg.UnifyHotbarKeybindMiedingerMid)
                     _fallbackCheckHook.Enable();
             }
@@ -405,9 +405,9 @@ public sealed partial class MtsdfVectorFont : ModuleBase
                 return;
             }
 
-            _bakePlateDrawHook = DService.Instance().Hook.HookFromAddress<AddonNamePlate.BakePlateRenderer.Delegates.Draw>(drawAddr, BakePlateDrawDetour);
+            _bakePlateDrawHook = IGameInteropProvider.Instance().HookFromAddress<AddonNamePlate.BakePlateRenderer.Delegates.Draw>(drawAddr, BakePlateDrawDetour);
             _bakePlateDrawHook.Enable();
-            DService.Instance().Log.Information($"[MtsdfVectorFont] NamePlate live-vector draw hook enabled via {src} @ 0x{drawAddr:X}");
+            IPluginLog.Instance().Information($"[MtsdfVectorFont] NamePlate live-vector draw hook enabled via {src} @ 0x{drawAddr:X}");
         }
         catch (Exception ex)
         {
@@ -459,7 +459,7 @@ public sealed partial class MtsdfVectorFont : ModuleBase
                 }
             }
 
-            DService.Instance().Log.Information(
+            IPluginLog.Instance().Information(
                 $"[MtsdfVectorFont] NamePlate bake cache invalidated: count={invalidated} disableFixedRes={addon->BakePlate.DisableFixedFontResolution} liveHook={_bakePlateDrawHook?.IsEnabled == true}");
         }
         catch (Exception ex)

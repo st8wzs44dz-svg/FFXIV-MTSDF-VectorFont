@@ -6,8 +6,9 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
-using OmenTools;
+using Dalamud.Plugin.Services;
 using OmenTools.Dalamud;
+using OmenTools.Extensions;
 
 namespace DailyRoutines.ModulesLocal;
 
@@ -541,7 +542,7 @@ public sealed partial class MtsdfVectorFont
                 _ = Task.Run(async () =>
                 {
                     var (ok, msg) = await _builder.CalibrateOpticalAlignmentAsync(calCfg, ct);
-                    await DService.Instance().Framework.RunOnFrameworkThread(() =>
+                    await IFramework.Instance().RunOnFrameworkThread(() =>
                     {
                         if (ok)
                         {
@@ -849,7 +850,7 @@ public sealed partial class MtsdfVectorFont
                 var (calOk, calMsg) = await _builder!.CalibrateOpticalAlignmentAsync(buildCfg, ct);
                 if (ct.IsCancellationRequested)
                 {
-                    await DService.Instance().Framework.RunOnFrameworkThread(() => SetNotice("已取消构建", true));
+                    await IFramework.Instance().RunOnFrameworkThread(() => SetNotice("已取消构建", true));
                     return;
                 }
                 if (calOk)
@@ -866,7 +867,7 @@ public sealed partial class MtsdfVectorFont
             string effectiveChnSig = buildCfg.ComputeChnAxisSignature();
             var (ok, builtChn, msg) = await _builder!.BuildAndDeployAsync(buildCfg, autoRegisterPenumbra: true, skipChnAxis: skipChn, ct);
 
-            await DService.Instance().Framework.RunOnFrameworkThread(() =>
+            await IFramework.Instance().RunOnFrameworkThread(() =>
             {
                 if (calSucceeded && !_cfg.ManualTypographyOverride)
                 {
@@ -1002,7 +1003,7 @@ public sealed partial class MtsdfVectorFont
             _shader!.TryAttach();
             if (_shader.ApplyParameters(_cfg))
             {
-                DService.Instance().Framework.RunOnFrameworkThread(InvalidateNamePlateBakeCache);
+                IFramework.Instance().RunOnFrameworkThread(InvalidateNamePlateBakeCache);
                 SetNotice("已重新接管游戏文字渲染并同步刷新头顶名牌。", false);
             }
             else
@@ -1015,7 +1016,7 @@ public sealed partial class MtsdfVectorFont
         ImGui.SameLine();
         if (ImGui.Button("刷新头顶名牌"))
         {
-            DService.Instance().Framework.RunOnFrameworkThread(InvalidateNamePlateBakeCache);
+            IFramework.Instance().RunOnFrameworkThread(InvalidateNamePlateBakeCache);
             SetNotice("已刷新场景内角色与 NPC 头顶名牌。", false);
         }
         DrawTooltip("立即清除名牌缓存并按当前参数重绘头顶名牌。");
@@ -1032,7 +1033,7 @@ public sealed partial class MtsdfVectorFont
             if (unifyHotbar) _fallbackCheckHook?.Enable();
             else _fallbackCheckHook?.Disable();
             SaveConfig(_cfg);
-            DService.Instance().Framework.RunOnFrameworkThread(RefreshHotbarKeybindCaches);
+            IFramework.Instance().RunOnFrameworkThread(RefreshHotbarKeybindCaches);
         }
         DrawTooltip("使快捷栏字母、组合键与数字保持统一的字体风格，切换立即生效。");
     }

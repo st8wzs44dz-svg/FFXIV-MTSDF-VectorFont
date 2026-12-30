@@ -1,4 +1,4 @@
-# FFXIV 高清矢量字体（`MtsdfVectorFont` v3.1）
+# FFXIV 高清矢量字体（`MtsdfVectorFont` v3.1.1）
 
 > **全游戏真 GPU MTSDF 矢量字体引擎 + 零 Hook DX11 实时微调（DailyRoutines 本地预编译模块）**
 
@@ -6,7 +6,7 @@
 
 ---
 
-## v3.1.0 核心特性
+## v3.1.1 核心特性
 
 * **全部 6 类游戏字体独立「替换 / 保留原版」**
   * **中文字体**（`ChnAXIS` 非拉丁 / `AXIS`）：对话、任务、聊天与头顶名牌中文正文。
@@ -35,13 +35,21 @@
 
 ## 旧版本升级迁移说明
 
-### 一、从 v3.0.0–v3.0.3 升级到 v3.1.0
+### 零、从 v3.1.0 升级到 v3.1.1（DailyRoutines 2.3.4+ 兼容必更）
+
+DailyRoutines `2.3.4.1` 重构了 `OmenTools` 服务访问接口（改为 C# 14 静态扩展方法 `I*.Instance()`）、调整了 `ModuleBase.LoadConfig` 签名，并将配置文件迁至 `DailyRoutines\PluginConfig.json`。旧版 `v3.1.0` 在 `2.3.4.1+` 下会因找不到旧方法而失效。
+
+1. 前往 **[Releases](../../releases)** 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.1.zip`，解压并覆盖原目录中的 `MtsdfVectorFont.dll`（同目录保留 `msdf-atlas-gen.exe`）。
+2. 如游戏正在运行，在游戏内 **`/xlplugins`** 中**重新加载 DailyRoutines 插件**（仅取消再勾选模块开关不会从磁盘重新读取新 DLL）。
+3. 现有 Penumbra 字库 Mod 与 `MtsdfVectorFont.json` **无需重建或删除**，直接沿用即可。
+
+### 一、从 v3.0.0–v3.0.3 升级到 v3.1.1
 
 > [!IMPORTANT]
-> 旧版 `v3.0.x` 在游戏内 `/xlplugins` 卸载/重载 DailyRoutines 时存在触发 DX11 设备移除（`DXGI_ERROR_DEVICE_REMOVED`）的隐患，**本次升级强烈建议先关闭游戏再覆盖 DLL**。升级到 `v3.1.0` 后该卸载崩溃已彻底修复。
+> 旧版 `v3.0.x` 在游戏内 `/xlplugins` 卸载/重载 DailyRoutines 时存在触发 DX11 设备移除（`DXGI_ERROR_DEVICE_REMOVED`）的隐患，**本次升级强烈建议先关闭游戏再覆盖 DLL**。升级到 `v3.1.1` 后该卸载崩溃已彻底修复。
 
 1. **关闭游戏**。
-2. 前往 **[Releases](../../releases)** 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.0.zip`，解压并覆盖原目录中的 `MtsdfVectorFont.dll`（同一文件夹内保留 `msdf-atlas-gen.exe`）。
+2. 前往 **[Releases](../../releases)** 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.1.zip`，解压并覆盖原目录中的 `MtsdfVectorFont.dll`（同一文件夹内保留 `msdf-atlas-gen.exe`）。
 3. **启动游戏**，打开 DailyRoutines → **界面（Interface）** → **「高清矢量字体」**。
    * 原配置文件 `MtsdfVectorFont.json` **无需删除**，会自动从 Schema v2 迁移至 v3（若原配置启用了独立战斗数字且字体文件存在，会自动将「战斗伤害与标题」切换为「替换」并保留原选字体；其余扩展字体默认「保留原版（高清矢量化）」）。
 4. 在第一页 **「字库工坊」** 中确认 6 项字体的「替换 / 保留原版」设置（右侧可直接看实时预览），点击一次 **`生成并应用字库`**：
@@ -49,23 +57,23 @@
    * 自动清理多余旧文件，并自动在 Penumbra 中**停用**旧版独立战斗数字 Mod `FFXIV_CombatNumbers_Montserrat_MTSDF`（停用后可在 Penumbra 列表里按需手动删除旧文件夹）。
 5. **重启一次游戏**即可生效。
 
-> ℹ️ **关于旧选项「战斗字体仅用于伤害飘字」**：`v3.1.0` 已彻底移除该选项及全部 FlyText/FontGroup 隔离挂钩。现在「战斗伤害与标题」将统一应用于所有 `Jupiter` 字号（伤害飘字、暴击大数字与艺术标题）；如希望标题保持原版风格，可将该项切换为 **「保留原版」**。
+> ℹ️ **关于旧选项「战斗字体仅用于伤害飘字」**：`v3.1.0+` 已彻底移除该选项及全部 FlyText/FontGroup 隔离挂钩。现在「战斗伤害与标题」将统一应用于所有 `Jupiter` 字号（伤害飘字、暴击大数字与艺术标题）；如希望标题保持原版风格，可将该项切换为 **「保留原版」**。
 
 ---
 
-### 二、从 v2.2.2 升级到 v3.1.0
+### 二、从 v2.2.2 升级到 v3.1.1
 
 1. **关闭游戏**。
-2. 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.0.zip`，解压并覆盖原目录中的 `MtsdfVectorFont.dll`（确认同一文件夹内保留 `msdf-atlas-gen.exe`）。
+2. 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.1.zip`，解压并覆盖原目录中的 `MtsdfVectorFont.dll`（确认同一文件夹内保留 `msdf-atlas-gen.exe`）。
 3. **启动游戏**，打开 DailyRoutines → **界面（Interface）** → **「高清矢量字体」**（原名「4K 矢量字体引擎」，底层标识仍为 `MtsdfVectorFont`，原 `MtsdfVectorFont.json` 会自动平滑迁移至 v3）。
 4. 若顶部提示检测到旧版冲突 Mod，点击 **`一键禁用冲突 Mod`**。
-5. 在 **「字库工坊」** 中确认 6 项字体搭配并点击 **`生成并应用字库`**，完成后**重启一次游戏**即可解锁全部 `v3.1.0` 特性。
+5. 在 **「字库工坊」** 中确认 6 项字体搭配并点击 **`生成并应用字库`**，完成后**重启一次游戏**即可解锁全部 `v3.1.1` 特性。
 
 ---
 
 ### 版本变化速查表
 
-| 项目 | v2.2.2 | v3.0.x | v3.1.0 |
+| 项目 | v2.2.2 | v3.0.x | v3.1.1 |
 | :--- | :--- | :--- | :--- |
 | 模块显示名 | `4K 矢量字体引擎` | `高清矢量字体` | **`高清矢量字体`**（保留原配置自动迁移） |
 | 字体定制粒度 | 仅 `ChnAXIS` 主字库 | `ChnAXIS` + 独立战斗数字 | **全部 6 类字体独立「替换 / 保留原版」** |
@@ -85,7 +93,7 @@
 * **XIVLauncherCN / Dalamud** + **Penumbra** + **DailyRoutines**
 
 ### 安装步骤
-1. 前往 **[Releases](../../releases)** 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.0.zip`，解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 位于同一文件夹）。
+1. 前往 **[Releases](../../releases)** 下载 `MtsdfVectorFont_DR_LocalModule_v3.1.1.zip`，解压到任意固定目录（确保 `MtsdfVectorFont.dll` 和 `msdf-atlas-gen.exe` 位于同一文件夹）。
 2. 在游戏内打开 **DailyRoutines** → **本地模块（LocalModules）** → 添加 `MtsdfVectorFont.dll` 并启用，随后进入 **界面（Interface）** → **「高清矢量字体」**。
 3. 在 **「字库工坊」** 中为 6 项字体选择 **「替换」** 或 **「保留原版」**，点击 **`生成并应用字库`**（完成后自动启用至 Penumbra），然后**重启一次游戏**即可生效！
 
@@ -94,7 +102,7 @@
 ## 常见问题（FAQ）
 
 * **Q：升级后为什么界面还是旧版本？**
-  * 请确认已覆盖 `MtsdfVectorFont.dll` 并**重启游戏**（或在已运行 `v3.1.0` 的情况下使用 `/xlplugins` 重载 DailyRoutines；仅在 DR 内取消再勾选模块开关不会从磁盘重新读取新 DLL）。
+  * 请确认已覆盖 `MtsdfVectorFont.dll` 并**重启游戏**（或在已运行 `v3.1.0+` 的情况下使用 `/xlplugins` 重载 DailyRoutines；仅在 DR 内取消再勾选模块开关不会从磁盘重新读取新 DLL）。
 * **Q：旧版独立战斗数字 Mod `FFXIV_CombatNumbers_Montserrat_MTSDF` 需要手动处理吗？**
   * 点击一次「生成并应用字库」后会自动在 Penumbra 中将其停用。停用后您可以放心在 Penumbra 中删除该旧 Mod 文件夹以释放空间。
 * **Q：拖动「日常调校」滑块时，普通界面变了但头顶名牌没变化？**

@@ -5,8 +5,9 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
-using OmenTools;
+using Dalamud.Plugin.Services;
 using OmenTools.Dalamud;
+using OmenTools.Extensions;
 
 namespace DailyRoutines.ModulesLocal;
 
@@ -136,7 +137,7 @@ internal sealed unsafe class FontPreviewService : IDisposable
     private static IDalamudTextureWrap? CreateTextureWrap(byte[] rgba, string debugName)
     {
         var spec = RawImageSpecification.Rgba32(PREVIEW_W, PREVIEW_H);
-        return DService.Instance().Texture.CreateFromRaw(spec, rgba, debugName);
+        return ITextureProvider.Instance().CreateFromRaw(spec, rgba, debugName);
     }
 
     // ------------------------------------------------------------------------
@@ -146,7 +147,7 @@ internal sealed unsafe class FontPreviewService : IDisposable
 
     private static byte[]? RenderVanillaFdtAlpha(PreviewSpec spec)
     {
-        var dataMgr = DService.Instance().Data;
+        var dataMgr = IDataManager.Instance();
         var fdtFile = dataMgr.GetFile(spec.VanillaFdtPrimary);
         string texFmt = spec.VanillaTexFormat;
         if (fdtFile == null && spec.VanillaFdtFallback != null)

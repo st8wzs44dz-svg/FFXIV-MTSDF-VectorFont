@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace FfxivMtsdfShared;
@@ -10,6 +11,26 @@ namespace FfxivMtsdfShared;
 internal unsafe static class MtsdfShaderCode
 {
     public const uint SHCD_TYPE = 0x73686364; // 'shcd'
+    public const int SHADER_CACHE_FORMAT_VERSION = 4;
+
+    private static float ClampFinite(float v, float min, float max, float fallback) =>
+        float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
+
+    public static string ComputeShaderCacheKey(
+        float pxRange, float edgeThreshold, float outlinePx, float oledContrast, float smallBoost,
+        bool subpixelVs, bool enableRgss)
+    {
+        pxRange       = ClampFinite(pxRange, 4.0f, 20.0f, 12.0f);
+        edgeThreshold = ClampFinite(edgeThreshold, 0.35f, 0.60f, 0.492f);
+        outlinePx     = ClampFinite(outlinePx, 0.0f, 3.0f, 1.35f);
+        oledContrast  = ClampFinite(oledContrast, 0.0f, 0.60f, 0.26f);
+        smallBoost    = ClampFinite(smallBoost, 0.0f, 1.0f, 0.65f);
+
+        string canonical = string.Create(CultureInfo.InvariantCulture,
+            $"v{SHADER_CACHE_FORMAT_VERSION}|pr={pxRange:0.0000}|et={edgeThreshold:0.0000}|ol={outlinePx:0.0000}|oc={oledContrast:0.0000}|sb={smallBoost:0.0000}|vs={(subpixelVs ? 1 : 0)}|rgss={(enableRgss ? 1 : 0)}");
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexString(hash);
+    }
 
     public static readonly (string PascalPath, string LowerPath, string EntryPoint, string FileName, bool IsVs)[] Targets =
     [
@@ -125,10 +146,10 @@ internal unsafe static class MtsdfShaderCode
 
     public static void ExportShcdFromVanillaDir(
         string vanillaDir, string outShaderDir,
-        float pxRange, float edgeThreshold, float outlinePx, float oledContrast, float smallBoost, bool subpixelVs)
+        float pxRange, float edgeThreshold, float outlinePx, float oledContrast, float smallBoost, bool subpixelVs, bool enableRgss = true)
     {
         Directory.CreateDirectory(outShaderDir);
-        byte[] psBytes = Encoding.UTF8.GetBytes(GeneratePsHlslSource(pxRange, edgeThreshold, outlinePx, oledContrast, smallBoost));
+        byte[] psBytes = Encoding.UTF8.GetBytes(GeneratePsHlslSource(pxRange, edgeThreshold, outlinePx, oledContrast, smallBoost, enableRgss));
         byte[] vsBytes = Encoding.UTF8.GetBytes(GenerateVsHlslSource());
         var compiled = new Dictionary<string, byte[]>();
 
@@ -147,11 +168,8 @@ internal unsafe static class MtsdfShaderCode
     }
 
     public static string GeneratePsHlslSource(
-        float pxRange, float edgeThreshold, float outlinePx, float oledContrast, float smallBoost)
+        float pxRange, float edgeThreshold, float outlinePx, float oledContrast, float smallBoost, bool enableRgss = true)
     {
-        static float ClampFinite(float v, float min, float max, float fallback) =>
-            float.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
-
         pxRange       = ClampFinite(pxRange, 4.0f, 20.0f, 12.0f);
         edgeThreshold = ClampFinite(edgeThreshold, 0.35f, 0.60f, 0.492f);
         outlinePx     = ClampFinite(outlinePx, 0.0f, 3.0f, 1.35f);
@@ -168,6 +186,7 @@ internal unsafe static class MtsdfShaderCode
         static const float OUTLINE_MAX_PX = {{F(outlinePx)}};
         static const float OLED_CONTRAST  = {{F(oledContrast)}};
         static const float SMALL_BOOST    = {{F(smallBoost)}};
+        static const float ENABLE_RGSS    = {{F(enableRgss ? 1.0f : 0.0f)}};
 
         bool isMtsdfAtlas() {
             float4 m = g_Texture.Load(int3(0, 0, 0));
@@ -194,21 +213,51 @@ internal unsafe static class MtsdfShaderCode
             return max(sqrt(0.5 * (dot(dx, dx) + dot(dy, dy))), 1e-4);
         }
 
-        float evalMtsdfAlpha(float4 texel, float2 dxUv, float2 dyUv, float2 texSize, float3 finalRgb) {
+        float sampleCorrectedSdf(float4 t, float smallFactor) {
+            float sdMsdf = median3(t.r, t.g, t.b);
+            float sdTrue = t.a;
+            float errBlend = smoothstep(0.12, 0.24, abs(sdMsdf - sdTrue));
+            return lerp(sdMsdf, sdTrue, max(smallFactor * 0.10, errBlend));
+        }
+
+        float evalMtsdfCoverage(float2 uv, float2 dxUv, float2 dyUv, float2 texSize, float3 finalRgb) {
             float texelsPerPx = calcTexelsPerPx(dxUv, dyUv, texSize);
             // Smoothly kicks in above 1.35x minification (120/140/180 UI tiers on 1080p/2K/4K), strictly 0 at 1:1 (360/combat).
             float smallFactor = smoothstep(1.35, 3.00, texelsPerPx);
-
-            float sdMsdf = median3(texel.r, texel.g, texel.b);
-            float sd = lerp(sdMsdf, texel.a, smallFactor * 0.10);
-
             float spr = max(PX_RANGE / texelsPerPx, 1.0);
-            float distPx = (sd - EDGE_THRESHOLD) * spr;
-
             float opticalBiasPx = smallFactor * (0.07 * SMALL_BOOST);
-            float aaHalf = lerp(0.50, 0.36, smallFactor * SMALL_BOOST);
 
-            float a = saturate((distPx + opticalBiasPx) / (2.0 * aaHalf) + 0.5);
+            float a;
+            [branch]
+            if (ENABLE_RGSS > 0.5 && texelsPerPx > 1.55) {
+                float rgssScale = min(1.0, 1.40 / max(texelsPerPx * 0.375, 1e-4));
+                float2 sdx = dxUv * rgssScale;
+                float2 sdy = dyUv * rgssScale;
+                float aaHalfSub = lerp(0.50, 0.28, smallFactor * SMALL_BOOST);
+                float inv2Aa = 0.5 / aaHalfSub;
+
+                float4 t0 = g_Texture.SampleLevel(g_Sampler, uv + sdx * 0.125 + sdy * 0.375, 0.0);
+                float4 t1 = g_Texture.SampleLevel(g_Sampler, uv - sdx * 0.125 - sdy * 0.375, 0.0);
+                float4 t2 = g_Texture.SampleLevel(g_Sampler, uv + sdx * 0.375 - sdy * 0.125, 0.0);
+                float4 t3 = g_Texture.SampleLevel(g_Sampler, uv - sdx * 0.375 + sdy * 0.125, 0.0);
+
+                float sd0 = sampleCorrectedSdf(t0, smallFactor);
+                float sd1 = sampleCorrectedSdf(t1, smallFactor);
+                float sd2 = sampleCorrectedSdf(t2, smallFactor);
+                float sd3 = sampleCorrectedSdf(t3, smallFactor);
+
+                float c0 = saturate(((sd0 - EDGE_THRESHOLD) * spr + opticalBiasPx) * inv2Aa + 0.5);
+                float c1 = saturate(((sd1 - EDGE_THRESHOLD) * spr + opticalBiasPx) * inv2Aa + 0.5);
+                float c2 = saturate(((sd2 - EDGE_THRESHOLD) * spr + opticalBiasPx) * inv2Aa + 0.5);
+                float c3 = saturate(((sd3 - EDGE_THRESHOLD) * spr + opticalBiasPx) * inv2Aa + 0.5);
+                a = 0.25 * (c0 + c1 + c2 + c3);
+            } else {
+                float4 texel = g_Texture.SampleLevel(g_Sampler, uv, 0.0);
+                float sd = sampleCorrectedSdf(texel, smallFactor);
+                float aaHalf = lerp(0.50, 0.36, smallFactor * SMALL_BOOST);
+                a = saturate(((sd - EDGE_THRESHOLD) * spr + opticalBiasPx) / (2.0 * aaHalf) + 0.5);
+            }
+
             return applyOpticalContrast(a, finalRgb);
         }
 
@@ -245,8 +294,7 @@ internal unsafe static class MtsdfShaderCode
                 g_Texture.GetDimensions(tw, th);
                 float2 texSize = float2(tw, th);
                 if (chanMask.x > 0.5) {
-                    float4 texel = g_Texture.SampleLevel(g_Sampler, uv, 0.0);
-                    float alpha = evalMtsdfAlpha(texel, dxUv, dyUv, texSize, color.rgb);
+                    float alpha = evalMtsdfCoverage(uv, dxUv, dyUv, texSize, color.rgb);
                     return float4(color.rgb, alpha * color.a);
                 }
                 float va = sampleAtlasVanillaCrisp(uv, dxUv, dyUv, texSize, chanMask);
@@ -274,8 +322,7 @@ internal unsafe static class MtsdfShaderCode
                 g_Texture.GetDimensions(tw, th);
                 float2 texSize = float2(tw, th);
                 if (chanMask.x > 0.5) {
-                    float4 texel = g_Texture.SampleLevel(g_Sampler, uv, 0.0);
-                    float alpha = evalMtsdfAlpha(texel, dxUv, dyUv, texSize, finalRgb);
+                    float alpha = evalMtsdfCoverage(uv, dxUv, dyUv, texSize, finalRgb);
                     return float4(finalRgb, alpha * color.a);
                 }
                 float va = sampleAtlasVanillaCrisp(uv, dxUv, dyUv, texSize, chanMask);
@@ -368,13 +415,44 @@ internal unsafe static class MtsdfShaderCode
 
                 if (chanMask.x > 0.5) {
                     float texelsPerPx = calcTexelsPerPx(dxUv, dyUv, texSize);
+                    float smallFactor = smoothstep(1.35, 3.00, texelsPerPx);
+                    float opticalBiasPx = smallFactor * (0.07 * SMALL_BOOST);
                     float spr = max(PX_RANGE / texelsPerPx, 1.0);
                     float singleTapMax = max(0.0, spr * (EDGE_THRESHOLD - 0.04) - 0.50);
-                    float sd = evalDilatedSdf(uv, uvMin, uvMax, dxUv, dyUv, halfTexel, OUTLINE_MAX_PX, singleTapMax);
-                    float effOutline = min(OUTLINE_MAX_PX, singleTapMax);
-                    float distPx = spr * (sd - EDGE_THRESHOLD) + effOutline;
-                    float floorGate = smoothstep(0.01, 0.06, sd);
-                    float alpha = saturate(distPx * 0.90 + 0.5) * floorGate * enableFade;
+                    float edgeSlope = lerp(1.00, 1.28, smallFactor * SMALL_BOOST);
+
+                    float alpha;
+                    [branch]
+                    if (OUTLINE_MAX_PX <= singleTapMax) {
+                        [branch]
+                        if (ENABLE_RGSS > 0.5 && texelsPerPx > 1.55) {
+                            float rgssScale = min(1.0, 1.40 / max(texelsPerPx * 0.375, 1e-4));
+                            float2 sdx = dxUv * rgssScale;
+                            float2 sdy = dyUv * rgssScale;
+
+                            float sd0 = sampleSdfInBox(uv + sdx * 0.125 + sdy * 0.375, uvMin, uvMax, halfTexel);
+                            float sd1 = sampleSdfInBox(uv - sdx * 0.125 - sdy * 0.375, uvMin, uvMax, halfTexel);
+                            float sd2 = sampleSdfInBox(uv + sdx * 0.375 - sdy * 0.125, uvMin, uvMax, halfTexel);
+                            float sd3 = sampleSdfInBox(uv - sdx * 0.375 + sdy * 0.125, uvMin, uvMax, halfTexel);
+
+                            float c0 = saturate((spr * (sd0 - EDGE_THRESHOLD) + OUTLINE_MAX_PX + opticalBiasPx) * edgeSlope + 0.5) * smoothstep(0.01, 0.06, sd0);
+                            float c1 = saturate((spr * (sd1 - EDGE_THRESHOLD) + OUTLINE_MAX_PX + opticalBiasPx) * edgeSlope + 0.5) * smoothstep(0.01, 0.06, sd1);
+                            float c2 = saturate((spr * (sd2 - EDGE_THRESHOLD) + OUTLINE_MAX_PX + opticalBiasPx) * edgeSlope + 0.5) * smoothstep(0.01, 0.06, sd2);
+                            float c3 = saturate((spr * (sd3 - EDGE_THRESHOLD) + OUTLINE_MAX_PX + opticalBiasPx) * edgeSlope + 0.5) * smoothstep(0.01, 0.06, sd3);
+                            alpha = 0.25 * (c0 + c1 + c2 + c3) * enableFade;
+                        } else {
+                            float sd = sampleSdfInBox(uv, uvMin, uvMax, halfTexel);
+                            float distPx = spr * (sd - EDGE_THRESHOLD) + OUTLINE_MAX_PX + opticalBiasPx;
+                            float floorGate = smoothstep(0.01, 0.06, sd);
+                            alpha = saturate(distPx * edgeSlope + 0.5) * floorGate * enableFade;
+                        }
+                    } else {
+                        float sd = evalDilatedSdf(uv, uvMin, uvMax, dxUv, dyUv, halfTexel, OUTLINE_MAX_PX, singleTapMax);
+                        float effOutline = min(OUTLINE_MAX_PX, singleTapMax);
+                        float distPx = spr * (sd - EDGE_THRESHOLD) + effOutline + opticalBiasPx;
+                        float floorGate = smoothstep(0.01, 0.06, sd);
+                        alpha = saturate(distPx * edgeSlope + 0.5) * floorGate * enableFade;
+                    }
                     return float4(color.rgb, alpha * color.a);
                 }
 
@@ -451,12 +529,14 @@ internal unsafe static class MtsdfShaderCode
 
                 if (chanMask.x > 0.5) {
                     float texelsPerPx = calcTexelsPerPx(dxUv, dyUv, texSize);
+                    float smallFactor = smoothstep(1.35, 3.00, texelsPerPx);
+                    float opticalBiasPx = smallFactor * (0.07 * SMALL_BOOST);
                     float spr = max(PX_RANGE / texelsPerPx, 1.0);
                     float glowPx = min(OUTLINE_MAX_PX * 1.45, 3.6);
                     float singleTapMax = max(0.0, spr * (EDGE_THRESHOLD - 0.04) - 0.50);
                     float sd = evalDilatedSdf(uv, uvMin, uvMax, dxUv, dyUv, halfTexel, glowPx, singleTapMax);
                     float effRadius = max(min(glowPx, singleTapMax), 0.25);
-                    float distPx = spr * (sd - EDGE_THRESHOLD);
+                    float distPx = spr * (sd - EDGE_THRESHOLD) + opticalBiasPx;
                     float floorGate = smoothstep(0.01, 0.06, sd);
                     float alpha = smoothstep(-effRadius, 0.5, distPx) * floorGate * enableFade;
                     return float4(color.rgb, alpha * color.a);

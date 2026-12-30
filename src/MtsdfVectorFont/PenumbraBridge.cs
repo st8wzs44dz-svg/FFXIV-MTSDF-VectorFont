@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
-using OmenTools;
+using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
 using OmenTools.Dalamud;
+using OmenTools.Extensions;
 
 namespace DailyRoutines.ModulesLocal;
 
@@ -20,7 +22,7 @@ internal static class PenumbraBridge
     {
         try
         {
-            var sub = DService.Instance().PI.GetIpcSubscriber<bool>("Penumbra.GetEnabledState");
+            var sub = IDalamudPluginInterface.Instance().GetIpcSubscriber<bool>("Penumbra.GetEnabledState");
             return sub.InvokeFunc();
         }
         catch
@@ -33,7 +35,7 @@ internal static class PenumbraBridge
     {
         try
         {
-            var piDir = DService.Instance().PI.ConfigDirectory;
+            var piDir = IDalamudPluginInterface.Instance().ConfigDirectory;
             if (piDir?.Parent != null && Directory.Exists(piDir.Parent.FullName))
                 return piDir.Parent.FullName;
         }
@@ -52,7 +54,7 @@ internal static class PenumbraBridge
     {
         try
         {
-            var sub = DService.Instance().PI.GetIpcSubscriber<string>("Penumbra.GetModDirectory");
+            var sub = IDalamudPluginInterface.Instance().GetIpcSubscriber<string>("Penumbra.GetModDirectory");
             string dir = sub.InvokeFunc();
             if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
                 return dir;
@@ -86,7 +88,7 @@ internal static class PenumbraBridge
     {
         try
         {
-            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
+            var getCol = IDalamudPluginInterface.Instance().GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
             var iface = getCol.InvokeFunc(COLLECTION_INTERFACE);
             if (iface.HasValue && iface.Value.Item1 != Guid.Empty) return iface.Value;
             var cur = getCol.InvokeFunc(COLLECTION_CURRENT);
@@ -102,7 +104,7 @@ internal static class PenumbraBridge
     {
         try
         {
-            var getCol = DService.Instance().PI.GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
+            var getCol = IDalamudPluginInterface.Instance().GetIpcSubscriber<byte, (Guid, string)?>("Penumbra.GetCollection");
             var def = getCol.InvokeFunc(COLLECTION_DEFAULT);
             if (def.HasValue && def.Value.Item1 != Guid.Empty) return def.Value;
             var cur = getCol.InvokeFunc(COLLECTION_CURRENT);
@@ -120,7 +122,7 @@ internal static class PenumbraBridge
     {
         try
         {
-            var pi = DService.Instance().PI;
+            var pi = IDalamudPluginInterface.Instance();
 
             // 1. AddMod or ReloadMod
             var addMod    = pi.GetIpcSubscriber<string, int>("Penumbra.AddMod.V5");
@@ -167,7 +169,7 @@ internal static class PenumbraBridge
         if (string.IsNullOrWhiteSpace(modFolderName)) return;
         try
         {
-            var pi = DService.Instance().PI;
+            var pi = IDalamudPluginInterface.Instance();
             var setMod = pi.GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
 
             var target = GetTargetCollection();
@@ -175,7 +177,7 @@ internal static class PenumbraBridge
             {
                 int rc = setMod.InvokeFunc(target.Value.Id, modFolderName, string.Empty, false);
                 if (rc == 0)
-                    DService.Instance().Log.Information($"[MtsdfVectorFont] 已自动停用旧版 Mod [{modFolderName}] ({target.Value.Name})");
+                    IPluginLog.Instance().Information($"[MtsdfVectorFont] 已自动停用旧版 Mod [{modFolderName}] ({target.Value.Name})");
             }
 
             var shaderCol = GetShaderCollection();
@@ -183,7 +185,7 @@ internal static class PenumbraBridge
             {
                 int rc = setMod.InvokeFunc(shaderCol.Value.Id, modFolderName, string.Empty, false);
                 if (rc == 0)
-                    DService.Instance().Log.Information($"[MtsdfVectorFont] 已自动停用旧版 Mod [{modFolderName}] ({shaderCol.Value.Name})");
+                    IPluginLog.Instance().Information($"[MtsdfVectorFont] 已自动停用旧版 Mod [{modFolderName}] ({shaderCol.Value.Name})");
             }
         }
         catch (Exception ex)
@@ -290,7 +292,7 @@ internal static class PenumbraBridge
             var target = GetTargetCollection();
             if (target == null) return false;
             var shaderCol = GetShaderCollection();
-            var setMod = DService.Instance().PI.GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
+            var setMod = IDalamudPluginInterface.Instance().GetIpcSubscriber<Guid, string, string, bool, int>("Penumbra.TrySetMod.V5");
             foreach (var c in conflicts)
             {
                 if (string.IsNullOrWhiteSpace(c.ModDir)) continue;

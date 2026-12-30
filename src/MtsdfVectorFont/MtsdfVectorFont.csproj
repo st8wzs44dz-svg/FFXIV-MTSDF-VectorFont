@@ -6,12 +6,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <LangVersion>latest</LangVersion>
+    <LangVersion>preview</LangVersion>
     <AssemblyName>MtsdfVectorFont</AssemblyName>
     <RootNamespace>DailyRoutines.ModulesLocal</RootNamespace>
-    <Version>3.1.0</Version>
-    <AssemblyVersion>3.1.0.0</AssemblyVersion>
-    <FileVersion>3.1.0.0</FileVersion>
+    <Version>3.1.1</Version>
+    <AssemblyVersion>3.1.1.0</AssemblyVersion>
+    <FileVersion>3.1.1.0</FileVersion>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <Optimize>true</Optimize>
@@ -30,7 +30,6 @@
     <Reference Include="Newtonsoft.Json"><HintPath>$(DalamudHooksDir)\Newtonsoft.Json.dll</HintPath><Private>false</Private></Reference>
 
     <Reference Include="DailyRoutines"><HintPath>$(DailyRoutinesDevDir)\DailyRoutines.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="DailyRoutines.Common"><HintPath>$(DailyRoutinesDevDir)\DailyRoutines.Common.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="OmenTools"><HintPath>$(DailyRoutinesDevDir)\OmenTools.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
 
